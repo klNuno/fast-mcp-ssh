@@ -97,7 +97,8 @@ struct ExecArgs {
     /// Run as this user
     #[arg(short = 'l', long, value_name = "USER")]
     user: Option<String>,
-    /// Give the command an empty stdin
+    /// Give the command an empty stdin. Needed inside a `while read` loop,
+    /// whose input it would take
     #[arg(short = 'n', long)]
     no_stdin: bool,
     /// Folder to run in
@@ -111,6 +112,7 @@ struct ExecArgs {
     timeout: Option<f64>,
     /// HOST or USER@HOST
     host: String,
+    /// Several words are joined with spaces, as ssh does
     #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
     command: Vec<String>,
 }
