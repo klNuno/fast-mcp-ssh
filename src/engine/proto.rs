@@ -117,7 +117,7 @@ pub enum Exit {
     Signal(String),
     /// Closed by the host without a word about the exit.
     Unknown,
-    /// Stopped on request, by force: it did not answer the signals.
+    /// Given up: asked to stop, then forced, it never ended. It may still run.
     Killed,
     /// The connection died first: the command may still be running.
     Lost(String),

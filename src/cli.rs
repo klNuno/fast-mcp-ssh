@@ -444,14 +444,20 @@ async fn print(
 
 /// What a shell would say of the same end.
 fn code_of(end: &End) -> Result<i32> {
-    const SIGNALS: [(&str, i32); 8] = [
+    // Those that SSH names, with their numbers on Linux.
+    const SIGNALS: [(&str, i32); 13] = [
         ("HUP", 1),
         ("INT", 2),
         ("QUIT", 3),
+        ("ILL", 4),
         ("ABRT", 6),
+        ("FPE", 8),
         ("KILL", 9),
+        ("USR1", 10),
         ("SEGV", 11),
+        ("USR2", 12),
         ("PIPE", 13),
+        ("ALRM", 14),
         ("TERM", 15),
     ];
     match &end.exit {
@@ -629,6 +635,7 @@ mod tests {
         };
         assert_eq!(code(Exit::Code(3)).unwrap(), 3);
         assert_eq!(code(Exit::Signal("TERM".into())).unwrap(), 143);
+        assert_eq!(code(Exit::Signal("FPE".into())).unwrap(), 136);
         let lost = code(Exit::Lost("cut".into())).unwrap_err();
         assert_eq!(exit_code(&lost), 255);
     }

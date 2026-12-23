@@ -247,6 +247,7 @@ impl<'a> Command<'a> {
         let mut script = String::new();
         if let Some(cwd) = self.cwd {
             let cwd = match cwd.strip_prefix('~') {
+                Some("") => "$HOME".to_string(),
                 Some(rest) => format!("(Join-Path $HOME {})", ps_quote(rest)),
                 None => ps_quote(cwd),
             };
@@ -552,6 +553,24 @@ mod tests {
         assert!(!several.line.contains('$'), "{}", several.line);
         assert!(several.script.is_ascii());
         assert_eq!(several.script.iter().filter(|b| **b == b'\n').count(), 1);
+    }
+
+    #[test]
+    fn powershell_finds_the_home_folder() {
+        for (cwd, place) in [
+            ("~", "$HOME"),
+            ("~/src", "(Join-Path $HOME '/src')"),
+            ("D:\\my dev", "'D:\\my dev'"),
+        ] {
+            let mut c = cmd("dir");
+            c.cwd = Some(cwd);
+            let sent = String::from_utf8(c.powershell()).unwrap();
+            let (_, script) = sent.split_once("FromBase64String('").unwrap();
+            let script = BASE64.decode(script.split('\'').next().unwrap()).unwrap();
+            let script = String::from_utf8(script).unwrap();
+            let start = format!("Set-Location -ErrorAction Stop -LiteralPath {place}\n");
+            assert!(script.starts_with(&start), "{script}");
+        }
     }
 
     #[test]

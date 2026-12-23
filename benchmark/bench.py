@@ -214,12 +214,14 @@ class Server:
         """Peak memory in MB and CPU time in ms, where /proc says them."""
         assert self.mcp is not None
         proc = Path(f"/proc/{self.mcp.proc.pid}")
-        if not proc.exists():
+        try:
+            status = (proc / "status").read_text().splitlines()
+            ticks = (proc / "stat").read_text().rsplit(")", 1)[1].split()
+        except OSError:
             return None
-        peak = next(
-            line for line in (proc / "status").read_text().splitlines() if line.startswith("VmHWM")
-        )
-        ticks = (proc / "stat").read_text().rsplit(")", 1)[1].split()
+        peak = next((line for line in status if line.startswith("VmHWM")), None)
+        if peak is None:  # it has died
+            return None
         cpu = (int(ticks[11]) + int(ticks[12])) / os.sysconf("SC_CLK_TCK") * 1000
         return int(peak.split()[1]) / 1024, cpu
 

@@ -482,7 +482,7 @@ impl Job {
             let order = tokio::select! {
                 () = changed, if !ended => continue,
                 () = sleep_until(again_at.unwrap_or(self.started)), if again_at.is_some() => continue,
-                Some(taken) = taken.recv() => {
+                Some(taken) = taken.recv(), if !ended => {
                     let told = frames.event(&Event::Taken(taken)).await;
                     if told.is_err() || frames.flush().await.is_err() {
                         return Left::Gone;
@@ -652,6 +652,30 @@ mod tests {
         assert_eq!((text.as_str(), skipped), ("one\ntwo\nthree", 0));
         assert_eq!(end.exit, Some(Exit::Code(4)));
         assert!(!end.running);
+        assert_eq!(follower.await.unwrap(), Left::Done);
+    }
+
+    #[tokio::test]
+    async fn nothing_follows_the_end() {
+        let job = job(1 << 20);
+        job.finish(Exit::Code(0));
+        let (tell, taken) = mpsc::unbounded_channel();
+        let (a, b) = tokio::io::duplex(1024);
+        let follower = {
+            let job = Arc::clone(&job);
+            let stdin = Stdin {
+                to_host: None,
+                taken,
+            };
+            tokio::spawn(async move { job.follow(0, b, Some(stdin)).await })
+        };
+        let mut reader = FrameReader::new(a);
+        let first = reader.event().await.unwrap();
+        assert!(matches!(first, Some(Event::End(_))));
+        tell.send(3).unwrap();
+        let more = tokio::time::timeout(Duration::from_millis(100), reader.event());
+        assert!(more.await.is_err());
+        drop(reader);
         assert_eq!(follower.await.unwrap(), Left::Done);
     }
 
