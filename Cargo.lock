@@ -658,6 +658,7 @@ dependencies = [
  "futures-util",
  "getrandom 0.4.4",
  "regex",
+ "ring",
  "rmcp",
  "russh",
  "russh-sftp",

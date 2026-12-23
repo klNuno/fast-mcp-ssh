@@ -5,6 +5,8 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Instant;
 
+use ring::digest::{SHA256, digest};
+
 use crate::audit::{self, Record, shorten};
 use crate::config::{Loaded, Target};
 use crate::error::{Error, Result};
@@ -85,7 +87,7 @@ impl Gate {
             }
         };
         let who = target.name();
-        let key = key_for(&[&who, command]);
+        let key = key_for(&who, command);
         let ttl = loaded.config.defaults.confirm_ttl.0;
         let mut approved = self.approved.lock().unwrap_or_else(PoisonError::into_inner);
         approved.retain(|_, at| at.elapsed() < ttl);
@@ -118,16 +120,12 @@ impl Gate {
     }
 }
 
-/// FNV-1a: the standard hasher may change from one build to the next, and
-/// this key makes a round trip through the client.
-fn key_for(parts: &[&str]) -> String {
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    let mut mix = |byte: u8| hash = (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3);
-    for part in parts {
-        part.bytes().for_each(&mut mix);
-        mix(0);
-    }
-    format!("confirm-{hash:016x}")
+/// Stands for a command among those approved: nobody must be able to write
+/// another one that has the same.
+fn key_for(who: &str, command: &str) -> String {
+    let hash = digest(&SHA256, format!("{who}\0{command}").as_bytes());
+    let hex = hash.as_ref().iter().map(|b| format!("{b:02x}"));
+    format!("confirm-{}", hex.collect::<String>())
 }
 
 #[cfg(test)]
@@ -183,7 +181,7 @@ mod tests {
 
     #[test]
     fn keys_do_not_mix_their_parts() {
-        assert_eq!(key_for(&["web", "ls"]), key_for(&["web", "ls"]));
-        assert_ne!(key_for(&["ab", "c"]), key_for(&["a", "bc"]));
+        assert_eq!(key_for("web", "ls"), key_for("web", "ls"));
+        assert_ne!(key_for("ab", "c"), key_for("a", "bc"));
     }
 }
