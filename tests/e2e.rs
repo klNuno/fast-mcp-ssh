@@ -21,6 +21,7 @@ use serde_json::{Value, json};
 
 const PROGRAM: &str = env!("CARGO_BIN_EXE_fast-mcp-ssh");
 const SSHD: &str = "/usr/sbin/sshd";
+const SFTP: &str = "Subsystem sftp internal-sftp";
 /// Nothing here takes this long unless it hangs.
 const PATIENCE: Duration = Duration::from_secs(40);
 
@@ -34,6 +35,11 @@ struct Host {
 impl Host {
     /// `None` on a machine that has no sshd.
     fn start(settings: &str) -> Option<Self> {
+        Self::with(settings, SFTP)
+    }
+
+    /// The same, with settings for the sshd too.
+    fn with(settings: &str, sshd: &str) -> Option<Self> {
         if !Path::new(SSHD).exists() {
             assert!(std::env::var("CI").is_err(), "{SSHD} is missing");
             return None;
@@ -55,7 +61,7 @@ impl Host {
         let config = format!(
             "Port {port}\nListenAddress 127.0.0.1\nHostKey {at}/host_key\n\
              AuthorizedKeysFile {at}/allowed\nStrictModes no\nUsePAM no\nPidFile none\n\
-             PasswordAuthentication no\nMaxStartups 200\nSubsystem sftp internal-sftp\n"
+             PasswordAuthentication no\nMaxStartups 200\n{sshd}\n"
         );
         std::fs::write(dir.path().join("sshd_config"), config).unwrap();
         let user = output(Command::new("id").arg("-un"));
@@ -447,7 +453,9 @@ fn folders_shells_and_stdin() {
 
 #[test]
 fn files_travel_with_the_command() {
-    let Some(host) = Host::start("") else { return };
+    let Some(host) = Host::with("", &format!("LogLevel VERBOSE\n{SFTP}")) else {
+        return;
+    };
     let mut mcp = Mcp::start(&host);
     let work = host.path("work");
     std::fs::create_dir_all(work.join("app/sub")).unwrap();
@@ -478,6 +486,9 @@ fn files_travel_with_the_command() {
     assert_eq!(result["content"][1]["mimeType"], "image/png");
     assert_eq!(result["content"][1]["data"], "iVBORw0KGgpyZXN0");
     assert_eq!(std::fs::read(work.join("back/out.txt")).unwrap(), b"ran\n");
+    // Both ways through one session, which is a process on the host.
+    let sessions = host.log().matches("subsystem 'sftp'").count();
+    assert_eq!(sessions, 1, "{}", host.log());
 
     // The second time, only what changed.
     std::fs::write(work.join("app/run.sh"), "#!/bin/sh\necho again\n").unwrap();
@@ -709,6 +720,78 @@ fn a_lost_connection_is_told_then_replaced() {
     assert!(said.contains("the connection was lost"), "{said}");
     assert_eq!(mcp.sh("echo back"), "back");
     assert_eq!(host.logins(), 2);
+    // Lost between two commands, it costs none.
+    let sshd = mcp.sh("echo $PPID");
+    let killed = Command::new("kill").args(["-9", &sshd]).status();
+    assert!(killed.unwrap().success());
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(mcp.sh("echo again"), "again");
+    assert_eq!(host.logins(), 3);
+}
+
+#[test]
+fn a_command_finds_its_channel_open() {
+    let Some(host) = Host::with("", &format!("LogLevel DEBUG1\n{SFTP}")) else {
+        return;
+    };
+    let mut mcp = Mcp::start(&host);
+    for i in 0..5 {
+        assert_eq!(mcp.sh(&format!("echo {i}")), i.to_string());
+    }
+    // One for each, and the one of the next command.
+    wait_until("the last one opens", || {
+        host.log().matches("ctype session").count() >= 6
+    });
+    assert_eq!(host.log().matches("ctype session").count(), 6);
+}
+
+#[test]
+fn a_host_that_accepts_one_session_is_enough() {
+    let Some(host) = Host::with("", &format!("MaxSessions 1\n{SFTP}")) else {
+        return;
+    };
+    let mut mcp = Mcp::start(&host);
+    for i in 0..3 {
+        assert_eq!(mcp.sh(&format!("echo {i}")), i.to_string());
+    }
+    assert_eq!(host.logins(), 1);
+    std::fs::write(host.path("work/a"), "one").unwrap();
+    let there = host.text("b");
+    let call = json!({
+        "host": "box",
+        "put": { "a": there },
+        "cmd": format!("cat {there}"),
+        "get": { (there.as_str()): "" },
+    });
+    let said = mcp.ok("exec", call);
+    assert_eq!(said, format!("[sent 3 B to {there}]\none\n[{there}]\none"));
+    let ids: Vec<_> = (0..6)
+        .map(|i| mcp.begin("exec", json!({ "host": "box", "cmd": format!("echo {i}") })))
+        .collect();
+    for (i, id) in ids.into_iter().enumerate() {
+        assert_eq!(text(&mcp.receive(id)["result"]), i.to_string());
+    }
+}
+
+#[test]
+fn a_host_without_sftp_says_so() {
+    let Some(host) = Host::with("", "") else {
+        return;
+    };
+    let mut mcp = Mcp::start(&host);
+    std::fs::write(host.path("work/a"), "one").unwrap();
+    let start = Instant::now();
+    let said = mcp.error(
+        "exec",
+        json!({ "host": "box", "put": { "a": host.text("b") }, "cmd": "echo ran" }),
+    );
+    assert!(
+        said.starts_with("box: no SFTP server starts there"),
+        "{said}"
+    );
+    assert!(said.ends_with("[the command did not run]"), "{said}");
+    assert!(start.elapsed() < Duration::from_secs(5));
+    assert_eq!(mcp.sh("echo on"), "on");
 }
 
 #[test]

@@ -1,6 +1,7 @@
 //! What an agent can call, and what it gets back.
 
 use std::collections::{BTreeMap, HashMap};
+use std::pin::pin;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -30,6 +31,10 @@ const SHORT_WAIT: Duration = Duration::from_secs(50);
 const MAX_WAIT: f64 = 86_400.0;
 /// What a command started in the background has to fail at once and be told.
 const BACKGROUND_WAIT: Duration = Duration::from_secs(1);
+/// The files that `put` has sent and those that `get` brings back go through
+/// one SFTP session if the command ends within this. It takes a process on the
+/// host, which is not worth keeping for longer.
+const KEEP_SFTP: Duration = Duration::from_secs(10);
 /// Hosts named in the description of the tools.
 const MAX_NAMED: usize = 80;
 
@@ -143,6 +148,14 @@ impl Reply {
     }
 }
 
+/// Files to bring back.
+struct Back<'a> {
+    loaded: &'a Loaded,
+    target: &'a Target,
+    cwd: Option<&'a str>,
+    get: &'a [(String, String)],
+}
+
 /// What this session knows of a job it has started or followed.
 #[derive(Clone)]
 struct Followed {
@@ -203,23 +216,24 @@ impl Tools {
     pub async fn exec(&self, call: &ExecCall, patient: bool, status: &Status) -> Result<Reply> {
         let (loaded, target) = self.client.config.find(call.host.as_deref())?;
         let mut reply = Reply::default();
+        let mut there = None;
         if !call.put.is_empty() {
             let sent = self.put(&loaded, &target, call, status, &mut reply).await;
-            sent.map_err(|e| match &call.cmd {
+            let sent = sent.map_err(|e| match &call.cmd {
                 Some(_) => Error::new(e.kind, format!("{}\n[the command did not run]", e.text)),
                 None => e,
-            })?;
+            });
+            let sent = sent?;
+            there = (!call.get.is_empty()).then_some(sent);
         }
+        let back = Back {
+            loaded: &loaded,
+            target: &target,
+            cwd: call.cwd.as_deref(),
+            get: &call.get,
+        };
         let Some(cmd) = &call.cmd else {
-            self.get(
-                &loaded,
-                &target,
-                call.cwd.as_deref(),
-                &call.get,
-                status,
-                &mut reply,
-            )
-            .await?;
+            self.get(back, there, status, &mut reply).await?;
             return Ok(reply);
         };
         let limit = match call.timeout {
@@ -246,7 +260,14 @@ impl Tools {
         };
         status.set(format!("running on {}", target.name()));
         let entry = Entry::new(defaults, &target, "exec", cmd);
-        let seen = exec::run(&self.client, request, call.stdin.clone(), wait).await;
+        let mut run = pin!(exec::run(&self.client, request, call.stdin.clone(), wait));
+        let seen = tokio::select! {
+            seen = &mut run => seen,
+            () = tokio::time::sleep(KEEP_SFTP), if there.is_some() => {
+                there = None;
+                run.await
+            }
+        };
         let seen = log(entry, seen)?;
         reply.add(&seen.text());
         let ended = seen.end.exit.is_some();
@@ -262,15 +283,7 @@ impl Tools {
             self.followed().insert(seen.job.clone(), followed);
         }
         if ended {
-            self.bring(
-                &loaded,
-                &target,
-                call.cwd.as_deref(),
-                &call.get,
-                status,
-                &mut reply,
-            )
-            .await;
+            self.bring(back, there, status, &mut reply).await;
         } else if !call.get.is_empty() {
             reply.add("[`get` will be done by the `job` call that sees its end]");
         }
@@ -284,15 +297,15 @@ impl Tools {
         call: &ExecCall,
         status: &Status,
         reply: &mut Reply,
-    ) -> Result<()> {
+    ) -> Result<Arc<Remote>> {
         let there = Remote::open(&self.client, loaded, target, call.cwd.as_deref()).await?;
-        let there = Side::Remote(there);
+        let side = Side::Remote(Arc::clone(&there));
         for (from, to) in &call.put {
             let what = format!("{from} -> {to}");
             let entry = Entry::new(&loaded.config.defaults, target, "put", &what);
             let done = async {
-                let (side, from) = self.other_side(loaded, target, from).await?;
-                files::copy(&side, &from, &there, to, status).await
+                let (other, from) = self.other_side(loaded, target, from).await?;
+                files::copy(&other, &from, &side, to, status).await
             }
             .await;
             entry.end(Record {
@@ -302,7 +315,7 @@ impl Tools {
             });
             reply.add(&done?.line("sent"));
         }
-        Ok(())
+        Ok(there)
     }
 
     /// The side of a copy that is not the host of the call: this machine, or
@@ -326,34 +339,36 @@ impl Tools {
     /// file that is not there, so a failure is only told.
     async fn bring(
         &self,
-        loaded: &Loaded,
-        target: &Target,
-        cwd: Option<&str>,
-        get: &[(String, String)],
+        back: Back<'_>,
+        there: Option<Arc<Remote>>,
         status: &Status,
         reply: &mut Reply,
     ) {
-        if get.is_empty() {
-            return;
-        }
-        if let Err(e) = self.get(loaded, target, cwd, get, status, reply).await {
+        if let Err(e) = self.get(back, there, status, reply).await {
             reply.add(&format!("[get: {}]", e.text));
         }
     }
 
     async fn get(
         &self,
-        loaded: &Loaded,
-        target: &Target,
-        cwd: Option<&str>,
-        get: &[(String, String)],
+        back: Back<'_>,
+        there: Option<Arc<Remote>>,
         status: &Status,
         reply: &mut Reply,
     ) -> Result<()> {
+        let Back {
+            loaded,
+            target,
+            cwd,
+            get,
+        } = back;
         if get.is_empty() {
             return Ok(());
         }
-        let there = Remote::open(&self.client, loaded, target, cwd).await?;
+        let there = match there {
+            Some(there) => there,
+            None => Remote::open(&self.client, loaded, target, cwd).await?,
+        };
         let side = Side::Remote(Arc::clone(&there));
         let mut errors = Vec::new();
         let mut wanted = Vec::new();
@@ -463,9 +478,13 @@ impl Tools {
             known.ended = true;
             let entry = Entry::new(defaults, &known.target, "job", &known.cmd);
             let _ = log(entry, Ok(seen));
-            let (cwd, get) = (known.cwd.as_deref(), &known.get);
-            self.bring(&loaded, &known.target, cwd, get, status, &mut reply)
-                .await;
+            let back = Back {
+                loaded: &loaded,
+                target: &known.target,
+                cwd: known.cwd.as_deref(),
+                get: &known.get,
+            };
+            self.bring(back, None, status, &mut reply).await;
         }
         if running {
             self.followed().insert(id.to_string(), known);

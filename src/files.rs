@@ -11,11 +11,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
 
 use bytes::BytesMut;
+use futures_util::future::join_all;
 use futures_util::{StreamExt, TryStreamExt, stream};
 use russh_sftp::client::error::Error as SftpError;
 use russh_sftp::client::{Config as SftpConfig, SftpSession, fs as sftp_fs};
 use russh_sftp::protocol::{FileAttributes, OpenFlags, StatusCode};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::sync::OnceCell;
 
 use crate::client::Client;
 use crate::config::{Loaded, Target};
@@ -35,6 +37,9 @@ const MAX_FILES: usize = 50_000;
 const MAX_IMAGE: u64 = 3_750_000;
 /// Neither do several that are larger than this together.
 const MAX_IMAGES: u64 = 4 * MAX_IMAGE;
+/// SFTP has one code, "Failure", for most of what goes wrong.
+const REFUSED: &str =
+    "the host refused, without saying why (disk full, file in use, or not a folder?)";
 
 /// Where one side of a copy lives.
 #[derive(Clone)]
@@ -48,9 +53,10 @@ pub struct Remote {
     name: String,
     sftp: SftpSession,
     os: Os,
-    home: String,
-    /// Relative paths start here.
-    base: String,
+    /// Asked for by the first path that depends on it.
+    home: OnceCell<String>,
+    /// Relative paths start here, or else from the home.
+    cwd: Option<String>,
     guards: Arc<CompiledGuards>,
 }
 
@@ -142,27 +148,42 @@ impl Remote {
             request_timeout_secs: 120,
             ..SftpConfig::default()
         };
-        let trouble = |e| Error::failed(format!("SFTP does not start on {name}: {}", plain(&e)));
-        let sftp = SftpSession::new_with_config(stream, config)
-            .await
-            .map_err(trouble)?;
-        let home = sftp.canonicalize(".").await.map_err(trouble)?;
-        let mut remote = Self {
+        let sftp = SftpSession::new_with_config(stream, config).await;
+        let sftp = sftp.map_err(|e| {
+            let why = match (&e, &target.user) {
+                (SftpError::Timeout, _) => "its SFTP server does not answer".to_string(),
+                // The stream ended instead of starting.
+                (_, Some(user)) => format!("no SFTP server starts there as '{user}'"),
+                (_, None) => "no SFTP server starts there".to_string(),
+            };
+            Error::failed(format!(
+                "{name}: {why}, so `put` and `get` cannot work. `cat > file` with `stdin` still \
+                 writes a file, and `cat` reads one"
+            ))
+        })?;
+        Ok(Arc::new(Self {
             name,
             sftp,
             os: ready.os,
-            base: home.clone(),
-            home,
+            home: OnceCell::new(),
+            cwd: cwd.map(str::to_string),
             guards: loaded.guards.for_host(&target.host),
-        };
-        if let Some(cwd) = cwd {
-            remote.base = remote.absolute(cwd)?;
-        }
-        Ok(Arc::new(remote))
+        }))
     }
 
     /// The path as SFTP wants it: absolute, with slashes, `/C:/x` for a drive.
-    fn absolute(&self, path: &str) -> Result<String> {
+    async fn absolute(&self, path: &str) -> Result<String> {
+        let path = self.slashed(path);
+        match &self.cwd {
+            Some(cwd) if !path.starts_with(['/', '~']) => {
+                let cwd = self.in_home(&self.slashed(cwd)).await?;
+                Ok(join(&cwd, &path))
+            }
+            _ => self.in_home(&path).await,
+        }
+    }
+
+    fn slashed(&self, path: &str) -> String {
         let mut path = path.to_string();
         if self.os == Os::Windows {
             path = path.replace('\\', "/");
@@ -170,17 +191,25 @@ impl Remote {
                 path.insert(0, '/');
             }
         }
-        Ok(match path.strip_prefix('~') {
-            Some("") => self.home.clone(),
-            Some(rest) if rest.starts_with('/') => join(&self.home, &rest[1..]),
+        path
+    }
+
+    async fn in_home(&self, path: &str) -> Result<String> {
+        if path.starts_with('/') {
+            return Ok(path.to_string());
+        }
+        let rest = match path.strip_prefix('~') {
+            Some(rest) if rest.is_empty() || rest.starts_with('/') => rest.trim_start_matches('/'),
             Some(_) => {
                 return Err(Error::usage(format!(
                     "{path}: only `~/` works in a path to copy, write the folder in full"
                 )));
             }
-            None if path.starts_with('/') => path,
-            None => join(&self.base, &path),
-        })
+            None => path,
+        };
+        let ask = || self.sftp.canonicalize(".");
+        let home = self.home.get_or_try_init(ask).await;
+        Ok(join(home.map_err(|e| self.trouble("~", &e))?, rest))
     }
 
     /// The path once every link on the way is followed, even when its end does
@@ -222,9 +251,7 @@ fn plain(e: &SftpError) -> String {
         SftpError::Status(s) => match s.status_code {
             StatusCode::NoSuchFile => "no such file or folder".into(),
             StatusCode::PermissionDenied => "permission denied".into(),
-            StatusCode::Failure => "the host refused, without saying why (disk full, file in use, \
-                 or not a folder?)"
-                .into(),
+            StatusCode::Failure => REFUSED.into(),
             _ => s.error_message.to_string(),
         },
         SftpError::Timeout => "no answer".into(),
@@ -261,9 +288,9 @@ fn blocked(e: Error, path: &str) -> Error {
 }
 
 impl Side {
-    fn absolute(&self, path: &str) -> Result<String> {
+    async fn absolute(&self, path: &str) -> Result<String> {
         match self {
-            Side::Remote(remote) => remote.absolute(path),
+            Side::Remote(remote) => remote.absolute(path).await,
             Side::Local(_) => {
                 let mut full = PathBuf::from(shellexpand::tilde(path).into_owned());
                 if full.is_relative() {
@@ -356,33 +383,38 @@ impl Side {
     }
 
     async fn check_read(&self, path: &str) -> Result<()> {
+        let named = |e| blocked(e, &self.shown(path));
         match self {
             Side::Local(guards) => {
-                let resolved = resolve_local_path(path);
-                guards.check_local_read(&resolved)
+                let real = resolve_local_path(path);
+                guards.check_local_read(&real).map_err(named)
             }
             Side::Remote(remote) => {
                 let guards = &remote.guards;
-                guards.check_sftp_read(path)?;
-                guards.check_sftp_read(&remote.resolve(path).await?)
+                guards.check_sftp_read(path).map_err(named)?;
+                let real = remote.resolve(path).await?;
+                guards.check_sftp_read(&real).map_err(named)
             }
         }
-        .map_err(|e| blocked(e, &self.shown(path)))
     }
 
-    async fn check_write(&self, path: &str) -> Result<()> {
+    /// Gives the place that a write there really reaches, links followed.
+    async fn check_write(&self, path: &str) -> Result<String> {
+        let named = |e| blocked(e, &self.shown(path));
         match self {
             Side::Local(guards) => {
-                let resolved = resolve_local_path(path);
-                guards.check_local_write(&resolved)
+                let real = resolve_local_path(path);
+                guards.check_local_write(&real).map_err(named)?;
+                Ok(real.to_string_lossy().into_owned())
             }
             Side::Remote(remote) => {
                 let guards = &remote.guards;
-                guards.check_sftp_write(path)?;
-                guards.check_sftp_write(&remote.resolve(path).await?)
+                guards.check_sftp_write(path).map_err(named)?;
+                let real = remote.resolve(path).await?;
+                guards.check_sftp_write(&real).map_err(named)?;
+                Ok(real)
             }
         }
-        .map_err(|e| blocked(e, &self.shown(path)))
     }
 
     /// Same as above for a file found in a folder that was checked: no link on
@@ -396,34 +428,64 @@ impl Side {
         }
     }
 
-    async fn reader(&self, path: &str) -> Result<Reader> {
-        match self {
+    async fn reader(&self, path: &str, size: u64) -> Result<Reader> {
+        let source = match self {
             Side::Local(_) => {
                 let file = tokio::fs::File::open(path).await;
                 let mut file = file.map_err(|e| local_trouble(path, &e))?;
                 file.set_max_buf_size(CHUNK);
-                Ok(Reader::Local(file))
+                Source::Local(file)
             }
             Side::Remote(remote) => {
                 let file = remote.sftp.open(path).await;
-                let file = file.map_err(|e| remote.trouble(path, &e))?;
-                Ok(Reader::Remote(Box::new(file)))
+                Source::Remote(Box::new(file.map_err(|e| remote.trouble(path, &e))?))
             }
+        };
+        Ok(Reader {
+            source,
+            left: (size > 0).then_some(size),
+        })
+    }
+
+    /// Creates a file, and the folder it goes to when there is none. It is
+    /// never more open than `mode`, even while it is being written.
+    async fn writer(&self, path: &str, mode: Option<u32>) -> Result<Writer> {
+        let folder = match self {
+            // The real paths of Windows have no slash.
+            Side::Local(_) => Path::new(path).parent().and_then(Path::to_str),
+            Side::Remote(_) => Some(split(path).0),
+        };
+        match (self.create(path, mode).await, folder) {
+            (Err(_), Some(folder)) if matches!(self.stat(folder).await, Ok(None)) => {
+                self.make_folder(folder).await?;
+                self.create(path, mode).await
+            }
+            (created, _) => created,
         }
     }
 
-    async fn writer(&self, path: &str) -> Result<Writer> {
+    async fn create(&self, path: &str, mode: Option<u32>) -> Result<Writer> {
+        let mode = mode.map(|mode| mode & 0o777);
         match self {
             Side::Local(_) => {
-                let file = tokio::fs::File::create(path).await;
+                let mut options = tokio::fs::OpenOptions::new();
+                options.write(true).create_new(true);
+                #[cfg(unix)]
+                options.mode(mode.unwrap_or(0o666));
+                let file = options.open(path).await;
                 let mut file = file.map_err(|e| local_trouble(path, &e))?;
                 file.set_max_buf_size(CHUNK);
                 Ok(Writer::Local(file))
             }
             Side::Remote(remote) => {
-                let flags = OpenFlags::CREATE | OpenFlags::TRUNCATE | OpenFlags::WRITE;
-                let file = remote.sftp.open_with_flags(path, flags).await;
-                let file = file.map_err(|e| remote.trouble(path, &e))?;
+                let flags = OpenFlags::CREATE | OpenFlags::EXCLUDE | OpenFlags::WRITE;
+                let attrs = FileAttributes {
+                    permissions: mode,
+                    ..FileAttributes::empty()
+                };
+                let sftp = &remote.sftp;
+                let file = sftp.open_with_flags_and_attributes(path, flags, attrs);
+                let file = file.await.map_err(|e| remote.trouble(path, &e))?;
                 Ok(Writer::Remote(Box::new(file)))
             }
         }
@@ -459,17 +521,29 @@ impl Side {
     }
 }
 
-enum Reader {
+struct Reader {
+    source: Source,
+    /// What is still to come of the announced size: asking a host for the end
+    /// of a file costs a round trip. Files of /proc announce none.
+    left: Option<u64>,
+}
+
+enum Source {
     Local(tokio::fs::File),
     Remote(Box<sftp_fs::File>),
 }
 
 impl Reader {
     async fn read(&mut self, buf: &mut BytesMut) -> std::io::Result<usize> {
-        match self {
-            Reader::Local(file) => file.read_buf(buf).await,
-            Reader::Remote(file) => file.read_buf(buf).await,
+        if self.left == Some(0) {
+            return Ok(0);
         }
+        let read = match &mut self.source {
+            Source::Local(file) => file.read_buf(buf).await?,
+            Source::Remote(file) => file.read_buf(buf).await?,
+        };
+        self.left = self.left.map(|left| left.saturating_sub(read as u64));
+        Ok(read)
     }
 }
 
@@ -486,8 +560,8 @@ impl Writer {
         }
     }
 
-    /// Everything is on the disk of the other side once this returns. The
-    /// owner can only be set by root: not being able to is no error.
+    /// The other side has all of it once this returns. Not every disk keeps
+    /// modes and dates, and only root gives a file away: that is no error.
     async fn finish(
         self,
         mode: Option<u32>,
@@ -506,42 +580,36 @@ impl Writer {
                             let _ = fchown(&file, Some(uid), Some(gid));
                         }
                         if let Some(mode) = mode {
-                            file.set_permissions(PermissionsExt::from_mode(mode))?;
+                            let _ = file.set_permissions(PermissionsExt::from_mode(mode));
                         }
                     }
                     let _ = (mode, owner);
-                    match mtime {
-                        Some(t) => file.set_modified(
-                            SystemTime::UNIX_EPOCH + Duration::from_secs(u64::from(t)),
-                        ),
-                        None => Ok(()),
+                    if let Some(t) = mtime {
+                        let date = SystemTime::UNIX_EPOCH + Duration::from_secs(u64::from(t));
+                        let _ = file.set_modified(date);
                     }
                 };
                 tokio::task::spawn_blocking(set)
                     .await
-                    .map_err(std::io::Error::other)?
+                    .map_err(std::io::Error::other)
             }
-            Writer::Remote(mut file) => {
-                file.flush().await?;
-                if let Some((uid, gid)) = owner {
-                    let attrs = FileAttributes {
-                        uid: Some(uid),
-                        gid: Some(gid),
-                        ..FileAttributes::empty()
-                    };
-                    let _ = file.set_metadata(attrs).await;
-                }
-                if mode.is_some() || mtime.is_some() {
-                    let attrs = FileAttributes {
-                        permissions: mode,
-                        atime: mtime,
-                        mtime,
-                        ..FileAttributes::empty()
-                    };
-                    file.set_metadata(attrs)
-                        .await
-                        .map_err(|e| std::io::Error::other(plain(&e)))?;
-                }
+            Writer::Remote(file) => {
+                let owned = owner.map(|(uid, gid)| FileAttributes {
+                    uid: Some(uid),
+                    gid: Some(gid),
+                    ..FileAttributes::empty()
+                });
+                // After the owner: a change of owner takes bits off the mode.
+                let rest = (mode.is_some() || mtime.is_some()).then(|| FileAttributes {
+                    permissions: mode,
+                    atime: mtime,
+                    mtime,
+                    ..FileAttributes::empty()
+                });
+                // They leave in this order, right behind the content.
+                let all = [owned, rest].into_iter().flatten();
+                join_all(all.map(|attrs| file.set_metadata(attrs))).await;
+                // Fails if a piece of the content did.
                 file.close().await
             }
         }
@@ -640,6 +708,9 @@ impl Drop for Partial<'_> {
 struct Item {
     from: String,
     to: String,
+    /// Where `to` really is. A link keeps pointing where it did: the file
+    /// behind it changes.
+    place: String,
     meta: Meta,
     old: Option<Meta>,
     /// Set to the date of the source, so that it is known as the same next
@@ -666,18 +737,30 @@ pub async fn copy(
 ) -> Result<Copied> {
     let content_only = source.ends_with(['/', '\\']);
     let into = dest.is_empty() || dest == "." || dest.ends_with(['/', '\\']);
-    let source = from.absolute(source)?;
+    let source = from.absolute(source).await?;
     let source = source.trim_end_matches('/');
-    let dest = to.absolute(dest)?;
+    let dest = to.absolute(dest).await?;
     let dest = match dest.trim_end_matches('/') {
         "" => "/",
         dest => dest,
     };
     status.set("looking at the files");
     let (parent, name) = split(source);
-    let there = to.stat(dest).await?;
+    // Where the copy goes, unless it is a file for a folder that exists. All
+    // the questions about it travel together.
+    let likely = if into && !content_only {
+        join(dest, name)
+    } else {
+        dest.to_string()
+    };
+    let (meta, may_read, mut old, mut place) = tokio::join!(
+        from.stat(source),
+        from.check_read(source),
+        to.stat(&likely),
+        to.check_write(&likely)
+    );
     let is_pattern = name.contains(['*', '?']);
-    let meta = match from.stat(source).await {
+    let meta = match meta {
         // Windows calls such a name wrong, not missing.
         Err(_) if is_pattern => None,
         found => found?,
@@ -688,9 +771,11 @@ pub async fn copy(
         }
         return Err(not_found(from, source).await);
     };
+    may_read?;
     let is_folder = |m: &Meta| m.kind == Kind::Folder;
+    let folder_there = matches!(&old, Ok(Some(m)) if is_folder(m));
     let target = match meta.kind {
-        Kind::File if into || there.as_ref().is_some_and(is_folder) => join(dest, name),
+        Kind::File if into || folder_there => join(dest, name),
         Kind::File => dest.to_string(),
         Kind::Folder if into && !content_only => join(dest, name),
         Kind::Folder => dest.to_string(),
@@ -701,28 +786,23 @@ pub async fn copy(
             )));
         }
     };
-    from.check_read(source).await?;
-    to.check_write(&target).await?;
+    if target != likely {
+        (old, place) = tokio::join!(to.stat(&target), to.check_write(&target));
+    }
+    let (old, place) = (old?, place?);
     let mut done = if is_folder(&meta) {
         copy_folder(from, source, to, &target, status).await?
     } else {
-        let old = if target == dest {
-            there
-        } else {
-            to.stat(&target).await?
-        };
         if old.as_ref().is_some_and(is_folder) {
             return Err(Error::usage(format!(
                 "{}: a folder is there, the file cannot take its place",
                 to.shown(&target)
             )));
         }
-        if old.is_none() {
-            to.make_folder(split(&target).0).await?;
-        }
         let item = Item {
             from: source.to_string(),
             to: target.clone(),
+            place,
             meta,
             old,
             dated: false,
@@ -904,9 +984,10 @@ async fn copy_folder(
                     }
                 }
                 let mut old = old.get(&name).copied();
+                let mut place = b.clone();
                 if old.is_some_and(|m| m.kind == Kind::Link) {
                     // Writing there ends up somewhere else: judge that place.
-                    to.check_write(&b).await?;
+                    place = to.check_write(&b).await?;
                     old = to.stat(&b).await?;
                 }
                 match meta.kind {
@@ -923,6 +1004,7 @@ async fn copy_folder(
                     Kind::File => items.push(Item {
                         from: a,
                         to: b,
+                        place,
                         meta,
                         old,
                         dated: true,
@@ -966,26 +1048,17 @@ fn is_same(new: &Meta, old: Option<&Meta>) -> bool {
 
 impl Copy<'_> {
     async fn file(&self, item: &Item) -> Result<()> {
-        let mut reader = self.from.reader(&item.from).await?;
+        let mut reader = self.from.reader(&item.from, item.meta.size).await?;
         let mut buf = BytesMut::with_capacity(CHUNK);
         let read = |e| self.failed(self.from, &item.from, &e);
         let mut len = reader.read(&mut buf).await.map_err(read)?;
-        // A link keeps pointing where it did: the file behind it changes.
-        let target = match (&item.old, self.to) {
-            (Some(_), Side::Remote(remote)) => remote.resolve(&item.to).await?,
-            (Some(_), Side::Local(_)) => match tokio::fs::canonicalize(&item.to).await {
-                Ok(real) => real.to_string_lossy().into_owned(),
-                Err(_) => item.to.clone(),
-            },
-            (None, _) => item.to.clone(),
-        };
         let mut partial = Partial {
             side: self.to,
-            path: partial_name(&target),
+            path: partial_name(&item.place),
             done: false,
         };
         let mode = self.mode(item, &buf);
-        let mut writer = self.to.writer(&partial.path).await?;
+        let mut writer = self.to.writer(&partial.path, mode).await?;
         let write = |e| self.failed(self.to, &item.to, &e);
         while len > 0 {
             writer.write(&buf).await.map_err(write)?;
@@ -998,7 +1071,7 @@ impl Copy<'_> {
         let mtime = item.meta.mtime.filter(|_| item.dated);
         let owner = item.old.and_then(|old| old.owner);
         writer.finish(mode, mtime, owner).await.map_err(write)?;
-        self.to.rename(&partial.path, &target).await?;
+        self.to.rename(&partial.path, &item.place).await?;
         partial.done = true;
         Ok(())
     }
@@ -1007,7 +1080,11 @@ impl Copy<'_> {
         match side {
             Side::Local(_) => local_trouble(path, e),
             Side::Remote(remote) => {
-                Error::failed(format!("{}:{}: {e}", remote.name, remote.shown(path)))
+                let why = match e.to_string() {
+                    why if why == "Failure" => REFUSED.to_string(),
+                    why => why,
+                };
+                Error::failed(format!("{}:{}: {why}", remote.name, remote.shown(path)))
             }
         }
     }
@@ -1043,7 +1120,7 @@ fn partial_name(path: &str) -> String {
 pub async fn to_show(remote: &Arc<Remote>, path: &str) -> Result<(Vec<String>, usize)> {
     const SHOWN: usize = 10;
     let side = Side::Remote(Arc::clone(remote));
-    let whole = side.absolute(path)?;
+    let whole = side.absolute(path).await?;
     let (folder, name) = split(&whole);
     if !name.contains(['*', '?']) || matches!(side.stat(&whole).await, Ok(Some(_))) {
         return Ok((vec![path.to_string()], 0));
@@ -1062,11 +1139,12 @@ pub async fn to_show(remote: &Arc<Remote>, path: &str) -> Result<(Vec<String>, u
 /// long, or an image. `images` is the size of those that are there already.
 pub async fn show(remote: &Arc<Remote>, path: &str, limit: usize, images: u64) -> Result<Shown> {
     let side = Side::Remote(Arc::clone(remote));
-    let path = side.absolute(path)?;
-    let Some(meta) = side.stat(&path).await? else {
+    let path = side.absolute(path).await?;
+    let (meta, may_read) = tokio::join!(side.stat(&path), side.check_read(&path));
+    let Some(meta) = meta? else {
         return Err(not_found(&side, &path).await);
     };
-    side.check_read(&path).await?;
+    may_read?;
     let shown = side.shown(&path);
     if meta.kind != Kind::File {
         return Err(Error::usage(format!(
@@ -1074,12 +1152,11 @@ pub async fn show(remote: &Arc<Remote>, path: &str, limit: usize, images: u64) -
         )));
     }
     let failed = |e: std::io::Error| Error::failed(format!("{shown}: {e}"));
-    let mut reader = side.reader(&path).await?;
+    let mut reader = side.reader(&path, meta.size).await?;
     let mut buf = BytesMut::with_capacity(CHUNK);
-    // Files of /proc and /sys announce no size: reading tells.
     while buf.len() < 16 && reader.read(&mut buf).await.map_err(failed)? > 0 {}
     if let Some(mime) = image(&buf) {
-        if meta.size > MAX_IMAGE.min(MAX_IMAGES - images) {
+        if meta.size > MAX_IMAGE.min(MAX_IMAGES.saturating_sub(images)) {
             return Err(Error::usage(format!(
                 "{shown}: this image is too big to be shown ({}), copy it to a local path",
                 size(meta.size)
@@ -1149,13 +1226,274 @@ pub fn split_host(path: &str) -> Option<(&str, &str)> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Mutex;
+
+    use russh_sftp::protocol::{Attrs, Data, File, Handle, Name, Packet, SftpHandle, Version};
+    use russh_sftp::protocol::{Status as Outcome, StatusCode as Code};
+    use russh_sftp::server;
+
     use super::*;
     use crate::config::Guards;
 
+    fn guards() -> Arc<CompiledGuards> {
+        Arc::new(CompiledGuards::compile(&Guards::default()).unwrap())
+    }
+
     fn local() -> Side {
-        Side::Local(Arc::new(
-            CompiledGuards::compile(&Guards::default()).unwrap(),
-        ))
+        Side::Local(guards())
+    }
+
+    /// A host with its files in memory, which writes down what it is asked.
+    #[derive(Clone, Default)]
+    struct Fake(Arc<Mutex<Disk>>);
+
+    #[derive(Default)]
+    struct Disk {
+        files: HashMap<String, Vec<u8>>,
+        asked: Vec<&'static str>,
+        /// The mode that the last new file started with.
+        mode: Option<u32>,
+        full: bool,
+    }
+
+    impl Fake {
+        fn with(path: &str, content: &str) -> Self {
+            let fake = Self::default();
+            let mut disk = fake.0.lock().unwrap();
+            disk.files.insert(path.into(), content.into());
+            drop(disk);
+            fake
+        }
+
+        async fn remote(&self, os: Os, cwd: Option<&str>) -> Arc<Remote> {
+            let (near, far) = tokio::io::duplex(1 << 20);
+            server::run(far, self.clone()).await;
+            Arc::new(Remote {
+                name: "web".into(),
+                sftp: SftpSession::new(near).await.unwrap(),
+                os,
+                home: OnceCell::new(),
+                cwd: cwd.map(str::to_string),
+                guards: guards(),
+            })
+        }
+
+        fn note<T>(&self, request: &'static str, act: impl FnOnce(&mut Disk) -> T) -> T {
+            let mut disk = self.0.lock().unwrap();
+            disk.asked.push(request);
+            act(&mut disk)
+        }
+
+        /// What was asked since the last look.
+        fn asked(&self) -> Vec<&'static str> {
+            std::mem::take(&mut self.0.lock().unwrap().asked)
+        }
+    }
+
+    fn fine(id: u32) -> Result<Outcome, Code> {
+        Ok(Outcome {
+            id,
+            status_code: Code::Ok,
+            error_message: String::new(),
+            language_tag: String::new(),
+        })
+    }
+
+    fn path_of(handle: &SftpHandle) -> String {
+        String::from_utf8_lossy(handle.as_bytes()).into_owned()
+    }
+
+    impl server::Handler for Fake {
+        type Error = Code;
+
+        fn unimplemented(&self) -> Code {
+            Code::OpUnsupported
+        }
+
+        async fn init(&mut self, _: u32, _: HashMap<String, String>) -> Result<Version, Code> {
+            let mut version = Version::new();
+            let rename = "posix-rename@openssh.com".to_string();
+            version.extensions.insert(rename, "1".into());
+            Ok(version)
+        }
+
+        async fn realpath(&mut self, id: u32, path: String) -> Result<Name, Code> {
+            self.note("realpath", |_| ());
+            let real = if path == "." { "/home/bob" } else { &path };
+            let files = vec![File::dummy(real)];
+            Ok(Name { id, files })
+        }
+
+        async fn stat(&mut self, id: u32, path: String) -> Result<Attrs, Code> {
+            let size = self.note("stat", |disk| disk.files.get(&path).map(Vec::len));
+            let attrs = FileAttributes {
+                size: Some(size.ok_or(Code::NoSuchFile)? as u64),
+                permissions: Some(0o100_640),
+                ..FileAttributes::empty()
+            };
+            Ok(Attrs { id, attrs })
+        }
+
+        async fn open(
+            &mut self,
+            id: u32,
+            path: String,
+            flags: OpenFlags,
+            attrs: FileAttributes,
+        ) -> Result<Handle, Code> {
+            self.note("open", |disk| {
+                if flags.contains(OpenFlags::CREATE) {
+                    disk.files.insert(path.clone(), Vec::new());
+                    disk.mode = attrs.permissions;
+                }
+            });
+            let handle = path.into();
+            Ok(Handle { id, handle })
+        }
+
+        async fn read(
+            &mut self,
+            id: u32,
+            handle: SftpHandle,
+            from: u64,
+            length: u32,
+        ) -> Result<Data, Code> {
+            let data: Vec<u8> = self.note("read", |disk| {
+                let file = disk.files[&path_of(&handle)].iter().copied();
+                file.skip(from as usize).take(length as usize).collect()
+            });
+            if data.is_empty() {
+                return Err(Code::Eof);
+            }
+            Ok(Data { id, data })
+        }
+
+        async fn write(
+            &mut self,
+            id: u32,
+            handle: SftpHandle,
+            at: u64,
+            data: Vec<u8>,
+        ) -> Result<Outcome, Code> {
+            self.note("write", |disk| {
+                if disk.full {
+                    return Err(Code::Failure);
+                }
+                let file = disk.files.get_mut(&path_of(&handle)).unwrap();
+                assert_eq!(file.len() as u64, at);
+                file.extend(data);
+                fine(id)
+            })
+        }
+
+        async fn fsetstat(
+            &mut self,
+            id: u32,
+            _: SftpHandle,
+            _: FileAttributes,
+        ) -> Result<Outcome, Code> {
+            self.note("fsetstat", |_| fine(id))
+        }
+
+        async fn close(&mut self, id: u32, _: SftpHandle) -> Result<Outcome, Code> {
+            self.note("close", |_| fine(id))
+        }
+
+        async fn remove(&mut self, id: u32, path: String) -> Result<Outcome, Code> {
+            self.note("remove", |disk| disk.files.remove(&path));
+            fine(id)
+        }
+
+        /// Only one is announced: the rename, with two paths.
+        async fn extended(&mut self, id: u32, _: String, data: Vec<u8>) -> Result<Packet, Code> {
+            let (length, rest) = data.split_first_chunk().unwrap();
+            let (from, to) = rest.split_at(u32::from_be_bytes(*length) as usize);
+            let text = |bytes: &[u8]| String::from_utf8(bytes.to_vec()).unwrap();
+            self.note("rename", |disk| {
+                let file = disk.files.remove(&text(from)).unwrap();
+                disk.files.insert(text(&to[4..]), file);
+            });
+            fine(id).map(Packet::Status)
+        }
+    }
+
+    #[tokio::test]
+    async fn a_copy_asks_a_host_for_no_more_than_it_needs() {
+        let dir = tempfile::tempdir().unwrap();
+        let (a, b) = (dir.path().join("a"), dir.path().join("b"));
+        std::fs::write(&a, "new").unwrap();
+        let fake = Fake::with("/srv/a", "old");
+        let web = Side::Remote(fake.remote(Os::Posix, None).await);
+        let status = Status::default();
+        let sent = copy(&local(), &slashed(&a), &web, "/srv/a", &status).await;
+        assert_eq!(sent.unwrap().bytes, 3);
+        assert_eq!(fake.0.lock().unwrap().files["/srv/a"], b"new");
+        // Nobody reads a private file while it is being written.
+        assert_eq!(fake.0.lock().unwrap().mode, Some(0o640));
+        assert_eq!(
+            fake.asked(),
+            [
+                "stat", "realpath", "open", "write", "fsetstat", "close", "rename"
+            ]
+        );
+        let got = copy(&web, "/srv/a", &local(), &slashed(&b), &status).await;
+        assert_eq!(got.unwrap().bytes, 3);
+        assert_eq!(std::fs::read(&b).unwrap(), b"new");
+        // The last one leaves without waiting for its answer.
+        let asked = fake.asked();
+        assert_eq!(asked[..4], ["stat", "realpath", "open", "read"]);
+        assert!(asked[4..].iter().all(|a| *a == "close"), "{asked:?}");
+    }
+
+    #[tokio::test]
+    async fn a_failed_copy_leaves_the_file_as_it_was() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("a");
+        std::fs::write(&a, vec![1u8; 1_000_000]).unwrap();
+        let fake = Fake::with("/srv/a", "old");
+        fake.0.lock().unwrap().full = true;
+        let web = Side::Remote(fake.remote(Os::Posix, None).await);
+        let sent = copy(&local(), &slashed(&a), &web, "/srv/a", &Status::default()).await;
+        let e = sent.unwrap_err();
+        assert!(
+            e.text.starts_with("web:/srv/a: the host refused") && e.text.contains("disk full"),
+            "{e}"
+        );
+        // What was sent of it goes away too.
+        for _ in 0..100 {
+            if fake.0.lock().unwrap().files.len() == 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            fake.0.lock().unwrap().files,
+            HashMap::from([("/srv/a".to_string(), b"old".to_vec())])
+        );
+    }
+
+    #[tokio::test]
+    async fn a_path_starts_from_the_folder_of_the_call_or_from_the_home() {
+        let fake = Fake::default();
+        for (os, cwd, path, whole) in [
+            (Os::Posix, None, "/x", "/x"),
+            (Os::Posix, None, "x", "/home/bob/x"),
+            (Os::Posix, None, "~", "/home/bob"),
+            (Os::Posix, Some("/srv"), "./x", "/srv/x"),
+            (Os::Posix, Some("/srv"), "", "/srv"),
+            (Os::Posix, Some("app"), "x", "/home/bob/app/x"),
+            (Os::Posix, Some("~/app"), "~/x", "/home/bob/x"),
+            (Os::Windows, None, r"C:\x", "/C:/x"),
+            (Os::Windows, Some(r"D:\a b"), r"c\d", "/D:/a b/c/d"),
+        ] {
+            let remote = fake.remote(os, cwd).await;
+            assert_eq!(remote.absolute(path).await.unwrap(), whole, "{path}");
+            // The home is only asked for when it counts.
+            let asked = usize::from(whole.starts_with("/home/bob"));
+            assert_eq!(fake.asked().len(), asked, "{path}");
+        }
+        let remote = fake.remote(Os::Posix, None).await;
+        assert!(remote.absolute("~bob/x").await.is_err());
     }
 
     fn slashed(p: &Path) -> String {
