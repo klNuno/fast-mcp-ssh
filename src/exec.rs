@@ -1,6 +1,7 @@
 //! A command as its caller lives it: start it, wait for as long as agreed,
 //! and say in a few words how it stands.
 
+use std::pin::pin;
 use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
@@ -17,6 +18,8 @@ use crate::output::{Kept, duration, size};
 
 /// Under this, how long a command took is not worth a line.
 const WORTH_TELLING: Duration = Duration::from_secs(10);
+/// What is shown of a line that is not finished.
+const PENDING: usize = 1000;
 
 /// What an operation is doing, for whoever waits for it.
 #[derive(Default)]
@@ -120,37 +123,49 @@ impl Talk {
 
     /// `stdin` is empty when the command was started without one.
     async fn follow(
-        mut self,
+        self,
         job: String,
         mut from: u64,
         mut stdin: Bytes,
         wait: Wait<'_>,
     ) -> Result<Seen> {
         let deadline = Instant::now() + wait.limit;
+        let Self {
+            mut events,
+            mut orders,
+        } = self;
+        // While the events are read, or each end could wait for the other.
+        let mut feeding = pin!(async move {
+            if !stdin.is_empty() {
+                while !stdin.is_empty() {
+                    let piece = stdin.split_to(STDIN_WINDOW.min(stdin.len()));
+                    orders.order(&Order::Stdin(piece)).await?;
+                }
+                orders.order(&Order::StdinEnd).await?;
+            }
+            Ok::<_, std::io::Error>(orders)
+        });
+        // Free once stdin has gone out: a command left alone before that would
+        // take the part it got for the whole.
+        let mut orders = None;
         let mut kept = match wait.part {
             Part::Ends => Kept::new(wait.show),
             Part::First => Kept::first(wait.show),
         };
         let mut lost = 0;
-        let mut credit = STDIN_WINDOW;
         let mut detached = false;
         let end = loop {
-            while credit > 0 && !stdin.is_empty() {
-                let piece = stdin.split_to(credit.min(stdin.len()));
-                credit -= piece.len();
-                self.orders
-                    .order(&Order::Stdin(piece))
-                    .await
-                    .map_err(gone)?;
-                if stdin.is_empty() {
-                    self.orders.order(&Order::StdinEnd).await.map_err(gone)?;
-                }
-            }
             let event = tokio::select! {
-                event = self.events.event() => event.map_err(gone)?,
-                () = sleep_until(deadline), if !detached => {
+                event = events.event() => event.map_err(gone)?,
+                fed = &mut feeding, if orders.is_none() => {
+                    orders = Some(fed.map_err(gone)?);
+                    continue;
+                }
+                () = sleep_until(deadline), if !detached && orders.is_some() => {
                     detached = true;
-                    self.orders.order(&Order::Detach).await.map_err(gone)?;
+                    if let Some(orders) = &mut orders {
+                        orders.order(&Order::Detach).await.map_err(gone)?;
+                    }
                     continue;
                 }
             };
@@ -164,15 +179,20 @@ impl Talk {
                     from += n;
                 }
                 Some(Event::Skipped(n)) => kept.skip(n),
-                Some(Event::Taken(n)) => credit += n as usize,
                 Some(Event::End(end)) => break end,
-                Some(Event::Stdout(_) | Event::Stderr(_)) => {}
+                Some(Event::Stdout(_) | Event::Stderr(_) | Event::Taken(_)) => {}
                 None => return Err(gone(std::io::ErrorKind::UnexpectedEof.into())),
             }
         };
         // What is not over, or was not shown whole, can be asked for again.
         if !detached && (end.running || kept.is_cut()) {
-            let _ = self.orders.order(&Order::Detach).await;
+            let orders = match orders {
+                Some(orders) => Ok(orders),
+                None => feeding.await,
+            };
+            if let Ok(mut orders) = orders {
+                let _ = orders.order(&Order::Detach).await;
+            }
         }
         Ok(Seen {
             job,
@@ -221,9 +241,14 @@ impl Seen {
                     self.from + position
                 )
             }));
-            if self.end.exit.is_none() {
-                text.push_str(pending);
+            // A line without end, such as a row of dots, has its end shown.
+            let start = pending.len().saturating_sub(PENDING);
+            let start = (start..).find(|at| pending.is_char_boundary(*at));
+            let end = &pending[start.unwrap_or(0)..];
+            if end.len() < pending.len() {
+                text.push_str("[...] ");
             }
+            text.push_str(end);
         }
         text.truncate(text.trim_end().len());
         if let Some(line) = self.verdict(text.is_empty()) {
@@ -264,6 +289,7 @@ impl Seen {
                 format!("given up{after}: it did not stop when asked, and may still run there")
             }
             Some(Exit::Lost(why)) => format!("{why}{after}: the command may still run there"),
+            Some(Exit::Refused) => "the host refused to run it".to_string(),
         };
         Some(if self.end.running {
             format!("[{said}, but a process it started still runs: job \"{id}\"]")
@@ -341,14 +367,18 @@ mod tests {
             "compiling\n[12%] ma\n\
              [still running after 2 min 0 s: job {\"id\":\"k3f9\"} waits for the rest]"
         );
+        s.end.pending = "é".repeat(PENDING);
+        let shown = format!("compiling\n[...] {}\n[still", "é".repeat(PENDING / 2));
+        assert!(s.text().starts_with(&shown), "{}", s.text());
         let mut s = seen("", Some(Exit::Code(0)), 50);
         s.end.stopped = true;
         assert_eq!(s.text(), "[stopped, exit 0]");
         let mut s = seen("up\n", Some(Exit::Code(0)), 50);
         s.end.running = true;
+        s.end.pending = "ready".into();
         assert_eq!(
             s.text(),
-            "up\n[exit 0, but a process it started still runs: job \"k3f9\"]"
+            "up\nready\n[exit 0, but a process it started still runs: job \"k3f9\"]"
         );
     }
 

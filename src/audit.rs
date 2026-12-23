@@ -16,6 +16,7 @@ use time::format_description::well_known::Rfc3339;
 
 use crate::config::{Defaults, Target};
 use crate::error::{Error, Kind};
+use crate::remote::Command;
 
 /// A script passed as a command can be long; its start is enough to know it.
 const MAX_CMD: usize = 16 * 1024;
@@ -26,6 +27,8 @@ pub struct Record<'a> {
     pub user: Option<&'a str>,
     /// The command, or `source -> destination` for a copy.
     pub cmd: &'a str,
+    pub cwd: Option<&'a str>,
+    pub shell: Option<&'a str>,
     pub exit_code: Option<i32>,
     pub took: Option<Duration>,
     /// Bytes sent to the host.
@@ -43,6 +46,10 @@ struct Line<'a> {
     user: Option<&'a str>,
     tool: &'a str,
     cmd: Cow<'a, str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cwd: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    shell: Option<Cow<'a, str>>,
     exit_code: Option<i32>,
     duration_ms: Option<u128>,
     bytes_in: Option<u64>,
@@ -57,7 +64,9 @@ pub struct Entry<'a> {
     cfg: &'a Defaults,
     target: &'a Target,
     tool: &'a str,
-    cmd: &'a str,
+    command: Command<'a>,
+    /// Size of what the command is given to read.
+    stdin: Option<u64>,
     started: Instant,
     open: bool,
 }
@@ -68,10 +77,26 @@ impl<'a> Entry<'a> {
             cfg,
             target,
             tool,
-            cmd,
+            command: Command {
+                cmd,
+                ..Command::default()
+            },
+            stdin: None,
             started: Instant::now(),
             open: true,
         }
+    }
+
+    pub fn exec(
+        cfg: &'a Defaults,
+        target: &'a Target,
+        command: Command<'a>,
+        stdin: Option<&str>,
+    ) -> Self {
+        let mut entry = Self::new(cfg, target, "exec", command.cmd);
+        entry.command = command;
+        entry.stdin = stdin.map(|text| text.len() as u64);
+        entry
     }
 
     /// Writes the line. `rec` holds what is new: how it ended.
@@ -83,7 +108,10 @@ impl<'a> Entry<'a> {
         self.open = false;
         let rec = Record {
             user: self.target.user.as_deref(),
-            cmd: self.cmd,
+            cmd: self.command.cmd,
+            cwd: self.command.cwd,
+            shell: self.command.shell,
+            bytes_in: rec.bytes_in.or(self.stdin),
             took: rec.took.or_else(|| Some(self.started.elapsed())),
             ..rec
         };
@@ -116,7 +144,9 @@ pub fn write(cfg: &Defaults, host: &str, tool: &str, rec: Record<'_>) {
         host,
         user: rec.user,
         tool,
-        cmd: scrub(shorten(rec.cmd)),
+        cmd: scrub(shorten(rec.cmd, MAX_CMD)),
+        cwd: rec.cwd,
+        shell: rec.shell.map(|shell| scrub(Cow::Borrowed(shell))),
         exit_code: rec.exit_code,
         duration_ms: rec.took.map(|d| d.as_millis()),
         bytes_in: rec.bytes_in,
@@ -193,11 +223,11 @@ fn rotate(path: &Path, max: u64, keep: usize) -> std::io::Result<()> {
     std::fs::rename(path, generation(1))
 }
 
-fn shorten(cmd: &str) -> Cow<'_, str> {
-    if cmd.len() <= MAX_CMD {
+pub fn shorten(cmd: &str, max: usize) -> Cow<'_, str> {
+    if cmd.len() <= max {
         return Cow::Borrowed(cmd);
     }
-    let mut end = MAX_CMD;
+    let mut end = max;
     while !cmd.is_char_boundary(end) {
         end -= 1;
     }
@@ -205,30 +235,47 @@ fn shorten(cmd: &str) -> Cow<'_, str> {
 }
 
 /// Hides the credentials a command line usually carries: `mysql -pSECRET`,
-/// `sshpass -p SECRET`, `--password=`, `Bearer`, `AWS_*=`. Best effort.
+/// `curl -u me:SECRET`, `--password=`, `TOKEN=`, `https://me:SECRET@box`. Best
+/// effort.
 fn scrub(text: Cow<'_, str>) -> Cow<'_, str> {
     static RE: OnceLock<Regex> = OnceLock::new();
     let re = RE.get_or_init(|| {
-        Regex::new(
+        // A value: quoted, or up to the next blank.
+        let value = r#"('[^']*' | "[^"]*" | [^\s'"|;&]+)"#;
+        let name = "(?:password|passwd|_pwd|token|secret|api[-_]?key)";
+        // One group in each case: what to hide.
+        Regex::new(&format!(
             r#"(?ix)
             # `-p` means a password for these programs only: `git rev-parse`,
             # `mkdir -p` and `ssh -p 22` are not theirs.
-            (?P<keep> \b(?:mysql|mariadb)[a-z-]*\b [^|;&\n]*? \s | \bsshpass\s+ )
-                (?: -p[^\s'"]+ | -p\s+\S+ )
-            | --(?:password|token|secret|api[-_]?key)[=\s]\S+
-            | (?:password|token|secret|api[-_]?key)=\S+
-            | Bearer\s+\S+
-            | Authorization:[^'"\n]*
-            | (?:AWS|GCP|AZURE|GITHUB|GITLAB|VAULT|STRIPE|TWILIO|SLACK|HF)_[A-Z0-9_]*(?:TOKEN|KEY|SECRET|PASSWORD|PASS)\s*=\s*\S+
-            "#,
-        )
+            \b(?:mysql|mariadb)[a-z-]*\b [^|;&\n]*? \s -p {value}
+            | \bsshpass\s+ -p\s* {value}
+            | \bcurl\b [^|;&\n]*? \s (?: -[a-z]*u | --(?:proxy-)?user[=\s] ) \s* {value}
+            | --[a-z-]*{name} [=\s]\s* {value}
+            | {name} ["']? \s*[=:]\s* {value}
+            | Authorization:\s* ([^'"\n]+)
+            | Bearer\s+ ([^\s'"]+)
+            | (?:AWS|GCP|AZURE|GITHUB|GITLAB|VAULT|STRIPE|TWILIO|SLACK|HF)_[a-z0-9_]*(?:KEY|PASS) \s*=\s* {value}
+            | ://[^\s/@:'"]*: ([^\s/@'"]+) @
+            | \b((?:gh[pousr]_|github_pat_|glpat-)[a-z0-9_-]{{10,}})
+            "#
+        ))
         .expect("scrub pattern compiles")
     });
     if !re.is_match(&text) {
         return text;
     }
-    let hidden = re.replace_all(&text, |c: &Captures<'_>| {
-        format!("{}[REDACTED]", c.name("keep").map_or("", |m| m.as_str()))
+    let hidden = re.replace_all(&text, |found: &Captures<'_>| {
+        let mut groups = found.iter().flatten();
+        match (groups.next(), groups.next()) {
+            (Some(all), Some(secret)) => {
+                let before = &all.as_str()[..secret.start() - all.start()];
+                let after = &all.as_str()[secret.end() - all.start()..];
+                // There can be another one on the way.
+                format!("{}[REDACTED]{after}", scrub(Cow::Borrowed(before)))
+            }
+            _ => "[REDACTED]".to_string(),
+        }
     });
     Cow::Owned(hidden.into_owned())
 }
@@ -262,6 +309,21 @@ mod tests {
                 "eyJ",
             ),
             ("AWS_SECRET_ACCESS_KEY=abcd1234 aws s3 ls", "abcd1234"),
+            ("mysql -u root -p'two words' -e x", "words"),
+            ("foo --password='two words' x", "words"),
+            ("foo --db-password \"two words\" x", "words"),
+            ("PGPASSWORD=hunter2 psql -h db", "hunter2"),
+            ("curl -u bob:hunter2 https://api/", "hunter2"),
+            ("curl -fsSu 'bob:hunter2' https://api/", "hunter2"),
+            ("curl --user=bob:hunter2 https://api/", "hunter2"),
+            (
+                "curl -H 'Authorization: Bearer hunter2' -u a:b x",
+                "hunter2",
+            ),
+            ("curl -H 'X-Api-Key: hunter2' https://api/", "hunter2"),
+            ("curl -d '{\"password\": \"hunter2\"}' x", "hunter2"),
+            ("git clone https://bob:hunter2@git.example/x", "hunter2"),
+            ("git clone https://ghp_abcdefghijkl@git.example/x", "ghp_"),
         ] {
             let out = scrubbed(cmd);
             assert!(!out.contains(secret), "{cmd} -> {out}");
@@ -279,9 +341,21 @@ mod tests {
             "powershell Get-Process",
             "tar -pxf a.tar && rsync -avz --partial a b",
             "grep mysql-server /var/log/dpkg.log",
+            "curl -fsSL https://example.com/x -o out",
+            "docker run --user 1000:1000 -p 80:80 web",
+            "rsync a user@web:/x && ssh git@github.com",
         ] {
             assert_eq!(scrubbed(cmd), cmd);
         }
+        // The rest of the line stays readable.
+        assert_eq!(
+            scrubbed("curl -sS -u bob:x https://api/v1 | jq ."),
+            "curl -sS -u [REDACTED] https://api/v1 | jq ."
+        );
+        assert_eq!(
+            scrubbed("git clone https://bob:x@git.example/a b"),
+            "git clone https://bob:[REDACTED]@git.example/a b"
+        );
     }
 
     #[test]
@@ -385,7 +459,7 @@ mod tests {
     #[test]
     fn a_long_script_is_cut() {
         let long = "é".repeat(MAX_CMD);
-        let short = shorten(&long);
+        let short = shorten(&long, MAX_CMD);
         assert!(short.len() < MAX_CMD + 40);
         assert!(short.ends_with(&format!("[+{} bytes]", long.len() - MAX_CMD)));
     }

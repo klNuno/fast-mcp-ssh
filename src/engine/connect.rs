@@ -397,8 +397,17 @@ async fn with_agent(handle: &mut SshHandle, user: &str) -> Result<bool> {
     }
     for identity in identities {
         let key = identity.public_key().into_owned();
+        // Since OpenSSH 8.8, no host takes what an RSA key signs by default.
+        let hash = match key.algorithm().is_rsa() {
+            true => handle
+                .best_supported_rsa_hash()
+                .await
+                .map_err(|e| trouble(&e))?
+                .flatten(),
+            false => None,
+        };
         let result = handle
-            .authenticate_publickey_with(user, key, None, &mut agent)
+            .authenticate_publickey_with(user, key, hash, &mut agent)
             .await
             .map_err(|e| trouble(&e))?;
         if result.success() {

@@ -295,8 +295,8 @@ const MAX_LINK_HOPS: usize = 40;
 /// component is followed too, since `open` and `create` both follow it: a
 /// link named `notes` that points at the config is judged as the config. A
 /// dangling link still leads `create` to its target, hence the manual hops.
-/// The parent may not exist yet (`get` creates it), so fall back to a lexical
-/// resolve rather than skipping the guard.
+/// Folders on the way may not exist yet (`get` creates them): what is there
+/// is resolved, and the rest is taken as written.
 pub fn resolve_local_path(raw: &str) -> PathBuf {
     let mut p = PathBuf::from(shellexpand::tilde(raw).into_owned());
     if p.is_relative()
@@ -318,12 +318,25 @@ pub fn resolve_local_path(raw: &str) -> PathBuf {
             None => target,
         };
     }
-    if let (Some(parent), Some(name)) = (p.parent(), p.file_name())
-        && let Ok(real) = parent.canonicalize()
-    {
-        return lexical_normalize(&real.join(name));
+    let plain = lexical_normalize(&p);
+    in_real_folder(&p)
+        .or_else(|| in_real_folder(&plain))
+        .unwrap_or(plain)
+}
+
+/// The deepest folder on the way that is there, links followed, and in it the
+/// names that are not there yet.
+fn in_real_folder(p: &Path) -> Option<PathBuf> {
+    let (mut folder, mut missing) = (p, Vec::new());
+    loop {
+        // None after a `..`: it would lead out of a folder that is not there.
+        missing.push(folder.file_name()?);
+        folder = folder.parent()?;
+        if let Ok(mut real) = folder.canonicalize() {
+            real.extend(missing.iter().rev());
+            return Some(real);
+        }
     }
-    lexical_normalize(&p)
 }
 
 /// Normalize one allowlist entry at config-load time, so a typo is a startup
@@ -1465,10 +1478,21 @@ mod tests {
         symlink(dir.path().join(".bashrc"), &out).unwrap();
         // Dangling: `create` through it would make the target.
         symlink(dir.path().join(".zshrc"), &later).unwrap();
+        // Several folders that are not there yet, behind a link.
+        let plugins = dir.path().join("plugins");
+        symlink(&ssh, &plugins).unwrap();
+        let deep = plugins.join("new/deep/x");
         let g = local_guards();
         assert!(g.check_local_read(&resolved(&notes)).is_err());
         assert!(g.check_local_write(&resolved(&out)).is_err());
         assert!(g.check_local_write(&resolved(&later)).is_err());
+        assert_eq!(
+            resolved(&deep),
+            ssh.canonicalize().unwrap().join("new/deep/x")
+        );
+        assert!(g.check_local_write(&resolved(&deep)).is_err());
+        let around = dir.path().join("gone/../plugins/new/x");
+        assert!(g.check_local_write(&resolved(&around)).is_err());
     }
 
     #[test]

@@ -146,6 +146,14 @@ impl Reply {
         }
         self.text.push_str(text);
     }
+
+    /// An error, with what was done before it.
+    fn cut_by(&self, mut e: Error) -> Error {
+        if !self.text.is_empty() {
+            e.text = format!("{}\n{}", self.text, e.text);
+        }
+        e
+    }
 }
 
 /// Files to bring back.
@@ -204,7 +212,12 @@ impl Tools {
             ));
         }
         let (loaded, target) = self.client.config.find(call.host.as_deref())?;
-        self.gate.check(&loaded, &target, &call.command().guarded())
+        let command = call.command();
+        let mut text = command.guarded();
+        if let Some(stdin) = call.stdin.as_ref().filter(|_| command.feeds_a_shell()) {
+            text = format!("{text}\n{stdin}");
+        }
+        self.gate.check(&loaded, &target, &text)
     }
 
     pub fn approve(&self, question: &Question) {
@@ -219,9 +232,11 @@ impl Tools {
         let mut there = None;
         if !call.put.is_empty() {
             let sent = self.put(&loaded, &target, call, status, &mut reply).await;
-            let sent = sent.map_err(|e| match &call.cmd {
-                Some(_) => Error::new(e.kind, format!("{}\n[the command did not run]", e.text)),
-                None => e,
+            let sent = sent.map_err(|mut e| {
+                if call.cmd.is_some() {
+                    e.text.push_str("\n[the command did not run]");
+                }
+                reply.cut_by(e)
             });
             let sent = sent?;
             there = (!call.get.is_empty()).then_some(sent);
@@ -233,8 +248,8 @@ impl Tools {
             get: &call.get,
         };
         let Some(cmd) = &call.cmd else {
-            self.get(back, there, status, &mut reply).await?;
-            return Ok(reply);
+            let got = self.get(back, there, status, &mut reply).await;
+            return got.map_err(|e| reply.cut_by(e)).map(|()| reply);
         };
         let limit = match call.timeout {
             _ if call.background => BACKGROUND_WAIT,
@@ -259,7 +274,7 @@ impl Tools {
             status,
         };
         status.set(format!("running on {}", target.name()));
-        let entry = Entry::new(defaults, &target, "exec", cmd);
+        let entry = Entry::exec(defaults, &target, call.command(), call.stdin.as_deref());
         let mut run = pin!(exec::run(&self.client, request, call.stdin.clone(), wait));
         let seen = tokio::select! {
             seen = &mut run => seen,
@@ -268,7 +283,7 @@ impl Tools {
                 run.await
             }
         };
-        let seen = log(entry, seen)?;
+        let seen = log(entry, seen).map_err(|e| reply.cut_by(e))?;
         reply.add(&seen.text());
         let ended = seen.end.exit.is_some();
         if !ended || seen.end.running {
@@ -666,7 +681,7 @@ fn definitions(hosts: &Hosts) -> Vec<Tool> {
                 "Program that runs `cmd`, instead of the login shell: `bash`, `python3`, \
                  `powershell`, `psql app`, `docker exec -i web sh`"
             ),
-            "timeout": number("Seconds to wait before `cmd` becomes a job. Default 120"),
+            "timeout": number("Seconds to wait before `cmd` becomes a job. Default 50 to 120"),
             "background": flag("Do not wait: make it a job at once"),
         },
         "required": host,
@@ -676,7 +691,7 @@ fn definitions(hosts: &Hosts) -> Vec<Tool> {
         "type": "object",
         "properties": {
             "id": string("Given by `exec`. Without it, lists the jobs of this folder"),
-            "timeout": number("Seconds to wait for the end. Default 120, 0 only looks"),
+            "timeout": number("Seconds to wait for the end. Default 50 to 120, and 0 only looks"),
             "from": json!({
                 "type": "integer",
                 "description": "Read the output again from this position",

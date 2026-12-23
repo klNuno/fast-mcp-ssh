@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 
 use russh::keys::load_secret_key;
 use russh::server::{self, Auth, ChannelOpenHandle, Msg, Session, VerifiedPublicKey};
-use russh::{Channel, ChannelId, Sig, SshId};
+use russh::{Channel, ChannelId, ChannelOpenFailure, Sig, SshId};
 use serde_json::{Value, json};
 
 const PROGRAM: &str = env!("CARGO_BIN_EXE_fast-mcp-ssh");
@@ -94,6 +94,20 @@ impl Host {
         Some(host)
     }
 
+    /// Another one, "old", whose connections open `sessions` in all.
+    fn add_old(&self, sessions: usize) {
+        let port = Old::start(&self.path("host_key"), sessions);
+        let config = self.path("home/hosts.toml");
+        let mut config = std::fs::File::options().append(true).open(config).unwrap();
+        let key = self.text("id_test");
+        writeln!(
+            config,
+            "[host.old]\naddr = \"127.0.0.1\"\nport = {port}\nuser = \"bob\"\n\
+             auth = \"key\"\nkey = \"{key}\""
+        )
+        .unwrap();
+    }
+
     fn path(&self, name: &str) -> PathBuf {
         self.dir.path().join(name)
     }
@@ -149,11 +163,14 @@ impl Drop for Host {
 }
 
 /// A server that ignores signals and says it is old, like those that do.
-struct Old;
+struct Old {
+    /// How many sessions a connection may still open.
+    left: usize,
+}
 
 impl Old {
     /// Its port.
-    fn start(key: &Path) -> u16 {
+    fn start(key: &Path, left: usize) -> u16 {
         let config = Arc::new(server::Config {
             server_id: SshId::Standard("SSH-2.0-OpenSSH_7.4".into()),
             keys: vec![load_secret_key(key, None).unwrap()],
@@ -167,7 +184,7 @@ impl Old {
             runtime.block_on(async {
                 let listener = tokio::net::TcpListener::from_std(listener).unwrap();
                 while let Ok((stream, _)) = listener.accept().await {
-                    let session = server::run_stream(Arc::clone(&config), stream, Old);
+                    let session = server::run_stream(Arc::clone(&config), stream, Old { left });
                     tokio::spawn(async { session.await?.await });
                 }
             });
@@ -193,6 +210,11 @@ impl server::Handler for Old {
         reply: ChannelOpenHandle,
         _: &mut Session,
     ) -> Result<(), Self::Error> {
+        if self.left == 0 {
+            reply.reject(ChannelOpenFailure::ResourceShortage).await;
+            return Ok(());
+        }
+        self.left -= 1;
         reply.accept().await;
         Ok(())
     }
@@ -248,6 +270,26 @@ impl server::Handler for Old {
             });
         });
         Ok(())
+    }
+}
+
+/// The shared service, for as long as this is there.
+struct Hub(Child);
+
+impl Hub {
+    fn start(host: &Host) -> Self {
+        let hub = host.program().arg("hub").stderr(Stdio::null()).spawn();
+        let hub = Self(hub.unwrap());
+        let socket = host.path("home/hub.v1.sock");
+        wait_until("the service listens", || socket.exists());
+        hub
+    }
+}
+
+impl Drop for Hub {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
     }
 }
 
@@ -388,6 +430,17 @@ fn text(result: &Value) -> String {
 fn job_id(text: &str) -> String {
     let at = text.find("{\"id\":\"").expect(text) + 7;
     text[at..at + 4].to_string()
+}
+
+/// Where the answer of `forward` says to connect.
+fn local_address(text: &str) -> &str {
+    text[1..].split(' ').next().unwrap()
+}
+
+/// What a copy under way has written so far.
+fn partials(host: &Host) -> String {
+    let mut find = Command::new("find");
+    output(find.arg(host.dir.path()).args(["-name", "*.partial"]))
 }
 
 fn is_alive(pid: &str) -> bool {
@@ -536,12 +589,35 @@ fn files_travel_with_the_command() {
         said.starts_with("ran\n[get: /nowhere: no such file"),
         "{said}"
     );
-    let leftovers = output(
-        Command::new("find")
-            .arg(host.dir.path())
-            .args(["-name", "*.partial"]),
-    );
-    assert_eq!(leftovers, "");
+    // What was done before an error counts too.
+    let call = json!({
+        "host": "box", "cwd": host.text("many"),
+        "put": { "dot.png": "a.png", "gone.png": "b.png" }, "cmd": "echo ran",
+    });
+    let said = mcp.error("exec", call);
+    let sent = format!("[sent 12 B to {}]\n", host.text("many/a.png"));
+    assert!(said.starts_with(&sent), "{said}");
+    assert_eq!(partials(&host), "");
+}
+
+#[test]
+fn files_that_did_not_come_can_be_asked_again() {
+    let Some(host) = Host::start("") else { return };
+    let mut mcp = Mcp::start(&host);
+    let huge = std::fs::File::create(host.path("huge")).unwrap();
+    huge.set_len(64 << 30).unwrap();
+    let call = json!({
+        "host": "box", "timeout": 0.1, "cmd": "sleep 0.5; echo done",
+        "get": { host.text("huge"): "back" },
+    });
+    let id = job_id(&mcp.ok("exec", call));
+    let asked = mcp.begin("job", json!({ "id": id }));
+    wait_until("the file comes", || !partials(&host).is_empty());
+    mcp.notify("notifications/cancelled", json!({ "requestId": asked }));
+    wait_until("nothing is left of it", || partials(&host).is_empty());
+    huge.set_len(3).unwrap();
+    let said = mcp.ok("job", json!({ "id": id }));
+    assert!(said.starts_with("done\n[got 3 B to "), "{said}");
 }
 
 #[test]
@@ -567,9 +643,23 @@ fn a_long_command_becomes_a_job() {
     // The rest, once, with the file that was asked for.
     let said = mcp.ok("job", json!({ "id": id }));
     assert_eq!(said, "wait...ok\n[exit 4]\n[r]\ndone");
-    let said = mcp.error("job", json!({ "id": id }));
-    assert!(said.starts_with(&format!("no job '{id}'")), "{said}");
     assert_eq!(mcp.ok("job", json!({})), "[no job]");
+    // An answer can be lost on the way: it is there again for a while.
+    let said = mcp.ok("job", json!({ "id": id }));
+    assert_eq!(said, "start\nwait...ok\n[exit 4]");
+    let said = mcp.error("job", json!({ "id": "none" }));
+    assert!(said.starts_with("no job 'none'"), "{said}");
+}
+
+#[test]
+fn a_command_gets_all_its_stdin_even_after_the_wait() {
+    let Some(host) = Host::start("") else { return };
+    let mut mcp = Mcp::start(&host);
+    let long = "0123456789abcde\n".repeat(200_000);
+    let call = json!({ "host": "box", "cmd": "sleep 1; wc -c", "stdin": long, "timeout": 0.1 });
+    let said = mcp.ok("exec", call);
+    assert!(said.starts_with("[still running after"), "{said}");
+    assert_eq!(mcp.ok("job", json!({ "id": job_id(&said) })), "3200000");
 }
 
 #[test]
@@ -594,16 +684,7 @@ fn a_job_can_be_stopped_with_all_it_started() {
 #[test]
 fn a_host_that_ignores_signals_is_told_otherwise() {
     let Some(host) = Host::start("") else { return };
-    let port = Old::start(&host.path("host_key"));
-    let config = host.path("home/hosts.toml");
-    let mut config = std::fs::File::options().append(true).open(config).unwrap();
-    let key = host.text("id_test");
-    writeln!(
-        config,
-        "[host.old]\naddr = \"127.0.0.1\"\nport = {port}\nuser = \"bob\"\n\
-         auth = \"key\"\nkey = \"{key}\""
-    )
-    .unwrap();
+    host.add_old(usize::MAX);
     let mut mcp = Mcp::start(&host);
     let call =
         json!({ "host": "old", "background": true, "cmd": "sleep 100 & echo $!; echo $$; wait" });
@@ -774,6 +855,92 @@ fn a_host_that_accepts_one_session_is_enough() {
 }
 
 #[test]
+fn a_place_is_free_once_the_host_has_ended_too() {
+    let servers = [
+        "/usr/lib/openssh/sftp-server",
+        "/usr/lib/ssh/sftp-server",
+        "/usr/libexec/openssh/sftp-server",
+    ];
+    let Some(server) = servers.iter().find(|s| Path::new(s).exists()) else {
+        return;
+    };
+    // Says that it has nothing more to say, and stays.
+    let slow = format!("{server}; exec <&- >&- 2>&-; sleep 0.5");
+    let Some(host) = Host::with("", &format!("MaxSessions 1\nSubsystem sftp {slow}")) else {
+        return;
+    };
+    let mut mcp = Mcp::start(&host);
+    std::fs::write(host.path("work/a"), "one").unwrap();
+    let there = host.text("b");
+    let said = mcp.ok("exec", json!({ "host": "box", "put": { "a": there } }));
+    assert_eq!(said, format!("[sent 3 B to {there}]"));
+    assert_eq!(mcp.sh("echo on"), "on");
+    // Each connection finds it out by asking ahead of time, and only so.
+    let refused = host.log().matches("no more sessions").count();
+    assert_eq!(refused, host.logins());
+}
+
+#[test]
+fn a_connection_that_is_good_for_one_session_is_replaced() {
+    let Some(host) = Host::start("") else { return };
+    host.add_old(1);
+    let mut mcp = Mcp::start(&host);
+    for i in 0..3 {
+        let call = json!({ "host": "old", "cmd": format!("echo {i}") });
+        assert_eq!(mcp.ok("exec", call), i.to_string());
+    }
+}
+
+#[test]
+fn a_host_that_accepts_no_session_says_so() {
+    let Some(host) = Host::with("", "MaxSessions 0") else {
+        return;
+    };
+    let mut mcp = Mcp::start(&host);
+    let said = mcp.error("exec", json!({ "host": "box", "cmd": "true" }));
+    assert_eq!(said, "box refuses to open a session");
+}
+
+#[test]
+fn an_rsa_key_in_an_agent_logs_in() {
+    let Some(host) = Host::start("") else {
+        return;
+    };
+    let made = Command::new("ssh-keygen")
+        .args(["-q", "-t", "rsa", "-b", "2048", "-N", "", "-f", "id_rsa"])
+        .current_dir(host.dir.path())
+        .status();
+    assert!(made.unwrap().success());
+    std::fs::copy(host.path("id_rsa.pub"), host.path("allowed")).unwrap();
+    let hosts = host.path("home/hosts.toml");
+    let with_agent = std::fs::read_to_string(&hosts)
+        .unwrap()
+        .replace("auth = \"key\"", "auth = \"agent\"");
+    std::fs::write(&hosts, with_agent).unwrap();
+    let socket = host.path("agent");
+    let mut agent = Command::new("ssh-agent")
+        .args(["-D", "-a"])
+        .arg(&socket)
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    wait_until("the agent", || socket.exists());
+    let added = Command::new("ssh-add")
+        .args(["-q", "id_rsa"])
+        .current_dir(host.dir.path())
+        .env("SSH_AUTH_SOCK", &socket)
+        .status();
+    let mut run = host.program();
+    run.args(["exec", "box", "echo in"]);
+    let ran = run.env("SSH_AUTH_SOCK", &socket).output();
+    let _ = agent.kill();
+    let _ = agent.wait();
+    assert!(added.unwrap().success());
+    let ran = ran.unwrap();
+    assert_eq!(ran.stdout, b"in\n", "{}", host.log());
+}
+
+#[test]
 fn a_host_without_sftp_says_so() {
     let Some(host) = Host::with("", "") else {
         return;
@@ -798,8 +965,17 @@ fn a_host_without_sftp_says_so() {
 fn guards_speak_before_the_host() {
     let Some(host) = Host::start("") else { return };
     let mut mcp = Mcp::start(&host);
-    let said = mcp.error("exec", json!({ "host": "box", "cmd": "rm -rf /" }));
+    // It would do nothing, should a guard let it go.
+    let harm = "false && rm -rf /";
+    let said = mcp.error("exec", json!({ "host": "box", "cmd": harm }));
     assert!(said.starts_with("blocked by guard '"), "{said}");
+    // On its stdin, a shell reads commands and the others read text.
+    let mut give = |cmd: &str| {
+        let call = json!({ "host": "box", "cmd": cmd, "stdin": harm, "cwd": "/" });
+        text(&mcp.call("exec", call))
+    };
+    assert!(give("bash -s").starts_with("blocked by guard '"));
+    assert_eq!(give("cat"), harm);
     let said = mcp.error(
         "exec",
         json!({ "host": "box", "get": { host.text("id_ed25519"): "" } }),
@@ -823,7 +999,13 @@ fn guards_speak_before_the_host() {
     let said = mcp.error("exec", json!({ "host": "bx", "cmd": "true" }));
     assert_eq!(said, "unknown host 'bx'. Hosts: box, twin");
     let audit = std::fs::read_to_string(host.path("home/audit.log")).unwrap();
-    assert!(audit.contains("\"cmd\":\"rm -rf /\""), "{audit}");
+    assert!(audit.contains(&format!("\"cmd\":\"{harm}\"")), "{audit}");
+    let line = audit.lines().find(|l| l.contains("\"cmd\":\"cat\""));
+    let line: Value = serde_json::from_str(line.unwrap()).unwrap();
+    assert_eq!(
+        (&line["cwd"], &line["bytes_in"]),
+        (&json!("/"), &json!(harm.len()))
+    );
 }
 
 #[test]
@@ -903,9 +1085,8 @@ fn a_port_leads_through_the_host() {
     let mut mcp = Mcp::start(&host);
     let port = host.port.to_string();
     let said = mcp.ok("forward", json!({ "host": "box", "to": port }));
-    let local = said[1..].split(' ').next().unwrap();
     let mut banner = String::new();
-    let stream = std::net::TcpStream::connect(local).unwrap();
+    let stream = std::net::TcpStream::connect(local_address(&said)).unwrap();
     BufReader::new(stream).read_line(&mut banner).unwrap();
     assert!(banner.starts_with("SSH-2.0-"), "{banner}");
     let said = mcp.error("forward", json!({ "host": "box", "to": "127.0.0.1:1" }));
@@ -926,6 +1107,12 @@ fn scripts_get_what_ssh_would_give() {
     assert_eq!(done.status.code(), Some(5));
     let big = vec![42u8; 5_000_000];
     assert_eq!(host.cli(&["exec", "box", "cat"], &big).stdout, big);
+    // To the last byte, even when the exit code comes first.
+    let done = host.cli(&["exec", "box", "(sleep 1; echo late) & echo now"], b"");
+    assert_eq!(done.stdout, b"now\nlate\n");
+    // A command that leaves its input does not turn into an error.
+    let done = host.cli(&["exec", "box", "exit 7"], &big);
+    assert_eq!(done.status.code(), Some(7));
     let done = host.cli(&["exec", "-t", "0.3", "box", "sleep 100"], b"");
     assert_eq!(done.status.code(), Some(124));
     let done = host.cli(&["exec", "nobody", "true"], b"");
@@ -942,6 +1129,14 @@ fn scripts_get_what_ssh_would_give() {
     let to = format!("box:{}", host.text("several"));
     assert!(host.cli(&["copy", "a", "b", &to], b"").status.success());
     assert_eq!(std::fs::read(host.path("several/b")).unwrap(), b"two");
+    // Into itself, by a name that hides it.
+    let from = format!("box:{}", host.text("several"));
+    let to = host.text("several/in");
+    let done = host.cli(&["copy", &from, &format!("twin:{to}")], b"");
+    assert!(done.status.success());
+    assert!(host.path("several/in/b").exists() && !host.path("several/in/in").exists());
+    let done = host.cli(&["copy", &from, &format!("box:{to}")], b"");
+    assert_eq!(done.status.code(), Some(2));
 
     // git and rsync take the program for ssh.
     let git = |args: &[&str]| {
@@ -987,16 +1182,104 @@ fn scripts_get_what_ssh_would_give() {
 }
 
 #[test]
-fn sessions_share_the_service() {
+fn a_script_that_is_stopped_stops_its_command() {
     let Some(host) = Host::start("") else { return };
-    let mut hub = host
+    let mut child = host
         .program()
-        .arg("hub")
-        .stderr(Stdio::null())
+        .args(["exec", "box", "echo $$; sleep 100"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
         .spawn()
         .unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    let mut pid = String::new();
+    stdout.read_line(&mut pid).unwrap();
+    assert!(is_alive(&pid), "{pid}");
+    let stopped = Command::new("kill").arg(child.id().to_string()).status();
+    assert!(stopped.unwrap().success());
+    assert_eq!(child.wait().unwrap().code(), Some(143));
+    wait_until("it stops", || !is_alive(&pid));
+
+    // A copy takes away what it had begun.
+    let huge = std::fs::File::create(host.path("work/huge")).unwrap();
+    huge.set_len(64 << 30).unwrap();
+    let to = format!("box:{}", host.text("there/"));
+    let mut child = host.program().args(["copy", "huge", &to]).spawn().unwrap();
+    wait_until("it starts", || !partials(&host).is_empty());
+    let stopped = Command::new("kill").arg(child.id().to_string()).status();
+    assert!(stopped.unwrap().success());
+    assert_eq!(child.wait().unwrap().code(), Some(143));
+    assert_eq!(partials(&host), "");
+
+    // Its limit holds even when nobody reads what it prints.
+    let start = Instant::now();
+    let mut child = host
+        .program()
+        .args(["exec", "-t", "0.5", "box", "cat /dev/zero"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    assert_eq!(child.wait().unwrap().code(), Some(124));
+    let took = start.elapsed();
+    assert!(took < Duration::from_secs(10), "{took:?}");
+}
+
+#[test]
+fn one_that_does_not_read_holds_nobody_up() {
+    let Some(host) = Host::start("") else { return };
+    let _hub = Hub::start(&host);
+    let mut slow = host
+        .program()
+        .args(["exec", "box", "cat /dev/zero"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // Long enough to fill all there is on the way.
+    let settle = || std::thread::sleep(Duration::from_millis(700));
+    slow.stdout.as_mut().unwrap().read_exact(&mut [0]).unwrap();
+    settle();
+    let mut mcp = Mcp::start(&host);
+    let start = Instant::now();
+    assert_eq!(mcp.sh("echo on"), "on");
+    let done = host.cli(&["exec", "box", "echo on"], b"");
+    assert_eq!(done.stdout, b"on\n");
+    // From the host to the host: each of the two waits for the other.
+    let pipe = format!(
+        "{PROGRAM} exec box 'head -c 50000000 /dev/zero' | {PROGRAM} exec box 'sleep 0.5; wc -c'"
+    );
+    let mut sh = Command::new("sh");
+    sh.arg("-c").arg(pipe);
+    sh.env("FAST_MCP_SSH_HOME", host.path("home"));
+    assert_eq!(output(&mut sh), "50000000");
+
+    // The same for a client of a port.
+    let source = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = source.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        // The first only sees whether the port answers.
+        for stream in source.incoming() {
+            let mut stream = stream.unwrap();
+            std::thread::spawn(move || while stream.write_all(&[0; 65536]).is_ok() {});
+        }
+    });
+    let said = mcp.ok("forward", json!({ "host": "box", "to": port }));
+    let mut client = std::net::TcpStream::connect(local_address(&said)).unwrap();
+    client.read_exact(&mut [0]).unwrap();
+    settle();
+    assert_eq!(mcp.sh("echo on"), "on");
+    let took = start.elapsed();
+    assert!(took < Duration::from_secs(5), "{took:?}");
+    slow.kill().unwrap();
+    slow.wait().unwrap();
+}
+
+#[test]
+fn sessions_share_the_service() {
+    let Some(host) = Host::start("") else { return };
+    let mut hub = Hub::start(&host);
     let socket = host.path("home/hub.v1.sock");
-    wait_until("the service listens", || socket.exists());
     let mode = std::fs::metadata(&socket).unwrap().permissions().mode();
     assert_eq!(mode & 0o777, 0o600);
     for i in 0..3 {
@@ -1031,9 +1314,9 @@ fn sessions_share_the_service() {
     assert!(!done.status.success());
 
     // Its end is clean, and sessions go on without it.
-    let pid = hub.id().to_string();
+    let pid = hub.0.id().to_string();
     assert!(Command::new("kill").arg(&pid).status().unwrap().success());
-    assert!(hub.wait().unwrap().success());
+    assert!(hub.0.wait().unwrap().success());
     assert!(!socket.exists());
     assert_eq!(second.sh("echo alone"), "alone");
 }

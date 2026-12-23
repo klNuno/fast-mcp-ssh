@@ -109,6 +109,8 @@ pub enum Exit {
     Killed,
     /// The connection died first: the command may still be running.
     Lost(String),
+    /// The host did not start it.
+    Refused,
 }
 
 /// Where a command stands when the client stops following it.
@@ -187,7 +189,7 @@ async fn read_exactly(r: &mut (impl AsyncRead + Unpin), len: usize) -> io::Resul
 
 fn length(len: usize) -> io::Result<[u8; 4]> {
     if len > MAX_FRAME {
-        return Err(io::Error::other("message too long"));
+        return Err(io::ErrorKind::InvalidInput.into());
     }
     Ok((len as u32).to_be_bytes())
 }

@@ -35,10 +35,15 @@ const MAX_HELD: usize = 32 * 1024 * 1024;
 /// A job nobody asked about for this long is forgotten, and stopped if it
 /// still runs.
 const FORGET_AFTER: Duration = Duration::from_secs(24 * 3600);
+/// How long a job can be asked for again once its end was given.
+const TOLD_FOR: Duration = Duration::from_secs(600);
 /// Size of the reads between a client and a channel.
 const BUFFER: usize = 256 * 1024;
 /// How long an SFTP server has to end once its client has left.
 const SFTP_GRACE: Duration = Duration::from_secs(2);
+/// A client of an SFTP server always reads, unless it is suspended. It would
+/// hold up all that shares the connection.
+const SFTP_STALL: Duration = Duration::from_secs(20);
 
 pub struct Engine {
     config: Arc<ConfigFile>,
@@ -79,7 +84,7 @@ impl Engine {
             Request::Sftp { host, user } => {
                 let opening = self.sftp(&host, user.as_deref());
                 match announce(opening, &mut stream).await? {
-                    Some((channel, _lease)) => join_sftp(stream, channel).await,
+                    Some((channel, lease)) => join_sftp(stream, channel, lease).await,
                     None => Ok(()),
                 }
             }
@@ -116,18 +121,34 @@ impl Engine {
         self.jobs.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// The jobs started from a folder, or all of them.
+    /// The jobs started from a folder, or all of them, without those whose end
+    /// was given.
     fn list(&self, owner: Option<&str>) -> Vec<JobInfo> {
         self.jobs()
             .iter()
-            .filter(|job| owner.is_none_or(|o| o == job.request.owner))
+            .filter(|job| owner.is_none_or(|o| o == job.request.owner) && !job.is_told())
             .map(|job| job.info())
             .collect()
     }
 
+    fn new_id(&self) -> String {
+        loop {
+            let id = random_id();
+            if !self.jobs().iter().any(|job| job.id == id) {
+                return id;
+            }
+        }
+    }
+
     async fn exec(&self, request: Exec, mut stream: impl Io) -> io::Result<()> {
+        let what = if request.raw {
+            Open::Flow
+        } else {
+            Open::Session
+        };
         let opened = tokio::select! {
-            opened = self.pool.open(&request.host, Open::Session) => opened,
+            biased;
+            opened = self.pool.open(&request.host, what) => opened,
             // The caller left while the host was being reached: run nothing.
             _ = stream.read_u8() => return Ok(()),
         };
@@ -176,7 +197,7 @@ impl Engine {
         let sent = match command.build(os, lease.login(), lease.passes_signals()) {
             Ok(sent) => sent,
             Err(e) => {
-                let _ = channel.close().await;
+                pool::close(channel).await;
                 return Err(e);
             }
         };
@@ -191,7 +212,7 @@ impl Engine {
             .config
             .current()
             .map_or(0, |l| l.config.defaults.max_capture_bytes);
-        let job = Job::new(new_id(), request, os, keep, self.stop.child_token());
+        let job = Job::new(self.new_id(), request, os, keep, &self.stop);
         let stdin = job::feed(&job, &write, sent.script, more);
         let (sink, raw) = if raw {
             let (sink, output) = mpsc::channel(16);
@@ -210,11 +231,11 @@ impl Engine {
         })
     }
 
-    async fn attach(&self, id: &str, from: u64, mut stream: impl Io) -> io::Result<()> {
+    async fn attach(self: Arc<Self>, id: &str, from: u64, mut stream: impl Io) -> io::Result<()> {
         let found = self.jobs().iter().find(|j| j.id == id).cloned();
         let Some(job) = found else {
             let e = Error::usage(format!(
-                "no job '{id}': its end was already given, or what ran it has stopped"
+                "no job '{id}': its end was given a while ago, or what ran it has stopped"
             ));
             return send_json(&mut stream, &Answer::Err(e)).await;
         };
@@ -224,8 +245,15 @@ impl Engine {
             ..Default::default()
         };
         send_json(&mut stream, &Answer::Ok(ready)).await?;
-        if job.follow(from, stream, None).await == Left::Done && job.is_over() {
-            self.jobs().retain(|j| !Arc::ptr_eq(j, &job));
+        if job.follow(from, stream, None).await == Left::Done && job.is_over() && job.tell() {
+            // Whoever asked may have left before it could use the answer.
+            let engine = Arc::downgrade(&self);
+            tokio::spawn(async move {
+                tokio::time::sleep(TOLD_FOR).await;
+                if let Some(engine) = engine.upgrade() {
+                    engine.jobs().retain(|j| !Arc::ptr_eq(j, &job));
+                }
+            });
         }
         Ok(())
     }
@@ -261,7 +289,7 @@ impl Engine {
         let asked = match user.filter(|u| *u != lease.login()) {
             None => channel.request_subsystem(true, "sftp").await,
             Some(user) if lease.os() == Os::Windows => {
-                let _ = channel.close().await;
+                pool::close(channel).await;
                 return Err(Error::usage(format!(
                     "{host} runs Windows, where files cannot be copied as '{user}': \
                      leave `{user}@` out"
@@ -284,6 +312,7 @@ async fn announce(
     stream: &mut impl Io,
 ) -> io::Result<Option<(Channel<Msg>, Lease)>> {
     let opened = tokio::select! {
+        biased;
         opened = opening => opened,
         _ = stream.read_u8() => return Ok(None),
     };
@@ -303,7 +332,7 @@ async fn announce(
 
 /// Joins a client and the SFTP server of a host, until one of them leaves. On
 /// a host without such a server the stream ends at once.
-async fn join_sftp(stream: impl Io, channel: Channel<Msg>) -> io::Result<()> {
+async fn join_sftp(stream: impl Io, channel: Channel<Msg>, mut lease: Lease) -> io::Result<()> {
     let (mut from_host, to_host) = channel.split();
     let (from_client, mut to_client) = tokio::io::split(stream);
     let up = async {
@@ -315,23 +344,31 @@ async fn join_sftp(stream: impl Io, channel: Channel<Msg>) -> io::Result<()> {
     let down = async {
         while let Some(message) = from_host.wait().await {
             match message {
-                ChannelMsg::Data { data } => to_client.write_all(&data).await?,
+                ChannelMsg::Data { data } => {
+                    let sending = to_client.write_all(&data);
+                    tokio::time::timeout(SFTP_STALL, sending).await??;
+                }
                 ChannelMsg::Failure | ChannelMsg::Eof | ChannelMsg::Close => break,
                 _ => {}
             }
         }
         to_client.shutdown().await
     };
-    tokio::pin!(down);
-    let done = tokio::select! {
-        done = &mut down => done,
-        sent = up => {
-            // The place is free once the server has ended.
-            let _ = tokio::time::timeout(SFTP_GRACE, down).await;
-            sent
+    let done = {
+        tokio::pin!(down);
+        tokio::select! {
+            done = &mut down => done,
+            sent = up => {
+                lease.ends();
+                let _ = tokio::time::timeout(SFTP_GRACE, down).await;
+                sent
+            }
         }
     };
+    // The place is free once the host has closed its side too.
     let _ = to_host.close().await;
+    let closed = async { while from_host.wait().await.is_some() {} };
+    let _ = tokio::time::timeout(SFTP_GRACE, closed).await;
     done
 }
 
@@ -344,7 +381,7 @@ struct Started {
 }
 
 /// Four letters or digits, none that looks like another.
-fn new_id() -> String {
+fn random_id() -> String {
     const LETTERS: &[u8; 32] = b"abcdefghijkmnpqrstuvwxyz23456789";
     let mut random = [0u8; 4];
     if getrandom::fill(&mut random).is_err() {
@@ -363,7 +400,7 @@ mod tests {
 
     #[test]
     fn ids_are_short_and_differ() {
-        let ids: std::collections::HashSet<_> = (0..50).map(|_| new_id()).collect();
+        let ids: std::collections::HashSet<_> = (0..50).map(|_| random_id()).collect();
         assert!(ids.len() > 45);
         assert!(ids.iter().all(|id| id.len() == 4));
     }

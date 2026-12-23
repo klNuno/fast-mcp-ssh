@@ -101,13 +101,17 @@ impl Cleaner {
     }
 
     fn write_char(&mut self, c: char, out: &mut String) {
+        if c == '\n' {
+            // No sequence has two lines: this one was never closed.
+            self.escape = Escape::None;
+        }
         self.escape = match (self.escape, c) {
             (Escape::None, _) => {
                 self.write_plain(c, out);
                 return;
             }
-            (Escape::Start, '[') => Escape::Csi,
-            (Escape::Start, ']' | 'P' | 'X' | '^' | '_') => Escape::Text,
+            (Escape::Start | Escape::TextEnd, '[') => Escape::Csi,
+            (Escape::Start | Escape::TextEnd, ']' | 'P' | 'X' | '^' | '_') => Escape::Text,
             (Escape::Start, '(' | ')' | '*' | '+' | '#' | '%' | ' ') => Escape::One,
             (Escape::Csi, '@'..='~') => {
                 // Erase line, from where the `\r` left the cursor.
@@ -135,6 +139,11 @@ impl Cleaner {
             }
             '\r' => self.rewind = true,
             '\x08' => drop(self.line.pop()),
+            // `find -print0` and the like: a NUL ends a name.
+            '\0' if self.os == Os::Posix && !self.line.is_empty() => {
+                self.junk += 1;
+                self.write_plain('\n', out);
+            }
             c if c.is_control() && c != '\t' => self.junk += 1,
             c => {
                 if self.rewind {
@@ -456,6 +465,25 @@ mod tests {
         assert_eq!(clean("\x1b]0;title\x07ok"), "ok");
         assert_eq!(clean("\x1b]8;;http://x\x1b\\link\x1b]8;;\x1b\\"), "link");
         assert_eq!(clean("\x1b(Bok\x1b="), "ok");
+        // Those that are never closed take their line, and no more.
+        assert_eq!(clean("a\x1b]0;title\nb\x1b[3\nc"), "a\nb\nc");
+        assert_eq!(clean("\x1b]0;title\x1b[1mok\x1b[0m"), "ok");
+    }
+
+    #[test]
+    fn a_nul_ends_a_name_and_binary_stays_binary() {
+        assert_eq!(clean("./a\0./b c\0"), "./a\n./b c\n");
+        let is_binary = |bytes: &[u8]| {
+            let mut cleaner = Cleaner::new(Os::Posix);
+            cleaner.push(Source::Stdout, bytes, &mut String::new());
+            cleaner.is_binary()
+        };
+        assert!(!is_binary("./some/file\0".repeat(100).as_bytes()));
+        let wide: Vec<u8> = "a file in UTF-16, of some length "
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        assert!(is_binary(&wide.repeat(3)));
     }
 
     #[test]

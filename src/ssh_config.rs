@@ -235,7 +235,17 @@ impl Parser {
             }
             if kw.eq_ignore_ascii_case("include") {
                 if self.resolve_includes {
+                    let open = self.current.as_ref();
+                    let open = open.map(|b| (b.patterns.clone(), b.implicit));
                     self.include(&value, base_dir, depth);
+                    // What follows is still for the block it stands in, not
+                    // for the last one of the included files.
+                    self.flush();
+                    self.current = open.map(|(patterns, implicit)| Block {
+                        patterns,
+                        entries: Vec::new(),
+                        implicit,
+                    });
                 }
                 continue;
             }
@@ -451,7 +461,7 @@ fn expand_glob(p: &Path) -> Vec<PathBuf> {
 /// `*` matches any run of characters, `?` exactly one. Iterative with a
 /// single backtrack point, so it is linear in practice and cannot recurse
 /// itself into a stack overflow. Compares by `char`, never by byte offset.
-fn glob_match(pattern: &str, text: &str) -> bool {
+pub fn glob_match(pattern: &str, text: &str) -> bool {
     let p: Vec<char> = pattern.chars().collect();
     let t: Vec<char> = text.chars().collect();
     let mut pi = 0usize;
@@ -694,6 +704,23 @@ mod tests {
         let c =
             SshConfig::parse_str("Host web\n  Include /nonexistent/*.conf\n  HostName 10.0.0.1\n");
         assert_eq!(c.query("web").host_name.as_deref(), Some("10.0.0.1"));
+    }
+
+    #[test]
+    fn a_block_goes_on_after_an_include() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config");
+        let more = "Port 2200\nHost db\n  HostName 10.0.0.2\n";
+        std::fs::write(dir.path().join("more"), more).unwrap();
+        let text = "Host web\n  HostName 10.0.0.1\n  Include more\n  User bob\n";
+        std::fs::write(&config, text).unwrap();
+        let config = SshConfig::parse_file(&config).unwrap();
+        let web = config.query("web");
+        assert_eq!(web.host_name.as_deref(), Some("10.0.0.1"));
+        assert_eq!((web.port, web.user.as_deref()), (Some(2200), Some("bob")));
+        let db = config.query("db");
+        assert_eq!(db.host_name.as_deref(), Some("10.0.0.2"));
+        assert_eq!((db.port, db.user), (None, None));
     }
 
     #[test]

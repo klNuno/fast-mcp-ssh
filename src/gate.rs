@@ -5,13 +5,15 @@ use std::collections::HashMap;
 use std::sync::{Mutex, PoisonError};
 use std::time::Instant;
 
-use crate::audit::{self, Record};
+use crate::audit::{self, Record, shorten};
 use crate::config::{Loaded, Target};
 use crate::error::{Error, Result};
 use crate::guards::GuardCheck;
 
 /// Approvals remembered at most. Past that, the user is asked again.
 const MAX_APPROVED: usize = 512;
+/// What a question shows of a long script.
+const SHOWN: usize = 4096;
 
 #[derive(Default)]
 pub struct Gate {
@@ -82,8 +84,9 @@ impl Gate {
             return Ok(None);
         }
         let text = format!(
-            "Run this on {who}? It matches the guard '{rule}'.\n\n{command}\n\n\
-             Answer \"yes\" to run it."
+            "Run this on {who}? It matches the guard '{rule}'.\n\n{}\n\n\
+             Answer \"yes\" to run it.",
+            shorten(command, SHOWN)
         );
         Ok(Some(Question { key, text, rule }))
     }

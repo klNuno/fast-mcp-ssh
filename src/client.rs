@@ -2,9 +2,13 @@
 //! this machine, else an engine inside this process, started when first
 //! needed.
 
+use std::io::ErrorKind;
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
+
+use tokio::time::timeout;
+use tokio_util::task::TaskTracker;
 
 use crate::config::ConfigFile;
 use crate::engine::Engine;
@@ -22,6 +26,8 @@ pub struct Client {
     /// Where the service listens, if it serves this config.
     socket: Option<PathBuf>,
     local: OnceLock<Arc<Engine>>,
+    /// What this process still has to finish or to tidy up before it ends.
+    pub work: TaskTracker,
 }
 
 impl Client {
@@ -30,6 +36,7 @@ impl Client {
             socket: hub::socket(&config),
             config,
             local: OnceLock::new(),
+            work: TaskTracker::new(),
         }
     }
 
@@ -81,8 +88,11 @@ impl Client {
         Ok(jobs)
     }
 
-    /// Stops what runs in this process. The service keeps its jobs.
+    /// Lets the work end, then stops what runs in this process. The service
+    /// keeps its jobs.
     pub async fn shut_down(&self, limit: Duration) {
+        self.work.close();
+        let _ = timeout(limit, self.work.wait()).await;
         if let Some(engine) = self.local.get() {
             engine.shut_down(limit).await;
         }
@@ -97,6 +107,9 @@ async fn talk(mut stream: Stream, request: &Request) -> Result<(Ready, Stream)> 
     .await;
     match answer {
         Ok(answer) => answer.map(|ready| (ready, stream)),
+        Err(e) if e.kind() == ErrorKind::InvalidInput => Err(Error::usage(
+            "a command of more than 64 MB: send it as a file, with `put`",
+        )),
         Err(e) => Err(Error::lost(format!("the SSH service stopped: {e}"))),
     }
 }

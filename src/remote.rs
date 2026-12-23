@@ -45,6 +45,7 @@ const CMD_EXE_MAX: usize = 8191;
 
 /// Shells that take a script as `-c 'text'`, which leaves stdin free.
 const SH_FAMILY: &[&str] = &["sh", "bash", "zsh", "dash", "ksh", "ash", "fish"];
+const WINDOWS_SHELLS: &[&str] = &["powershell", "pwsh", "cmd"];
 
 /// Runs `$2` in the login shell of user `$1`, from its home. `setpriv` keeps
 /// the process in sshd's group, so a kill reaches it; `su` is for hosts that
@@ -86,6 +87,20 @@ impl<'a> Command<'a> {
             text = format!("{text}{shell}\n");
         }
         text + self.cmd
+    }
+
+    /// Whether a shell reads what comes on stdin, as with `bash -s`: it is
+    /// then a command like any other.
+    pub fn feeds_a_shell(&self) -> bool {
+        let is_shell = |word: &str| {
+            let name = program(word);
+            SH_FAMILY.contains(&name) || WINDOWS_SHELLS.contains(&name)
+        };
+        // Those that run `cmd` themselves leave stdin to it.
+        let shell = self.shell.filter(|shell| !is_shell(shell)).unwrap_or("");
+        let apart = |c: char| c.is_whitespace() || "|;&()<>`'\"".contains(c);
+        let mut words = shell.split(apart).chain(self.cmd.split(apart));
+        words.any(|word| is_shell(word) || matches!(program(word), "ssh" | "su"))
     }
 
     /// `signals` is false for a host that does not pass them on.
@@ -144,7 +159,8 @@ impl<'a> Command<'a> {
             .shell
             .unwrap_or(if several { "powershell" } else { "" });
         let cd = |rest: &str| match self.cwd {
-            Some(cwd) => format!("cd /d \"{}\" && {rest}", windows_path(cwd)),
+            // After `&&`, only the first command of the line would wait for it.
+            Some(cwd) => format!("cd /d \"{}\" || exit 1 & {rest}", windows_path(cwd)),
             None => rest.to_string(),
         };
         let sent = match program(shell) {
@@ -254,8 +270,9 @@ fn program(shell: &str) -> &str {
     };
     // Names compare in lower case; only the Windows ones are ever written
     // otherwise.
-    ["powershell", "pwsh", "cmd"]
-        .into_iter()
+    WINDOWS_SHELLS
+        .iter()
+        .copied()
         .find(|known| known.eq_ignore_ascii_case(name))
         .unwrap_or(name)
 }
@@ -388,7 +405,7 @@ mod tests {
         let mut c = cmd("dir");
         c.cwd = Some("D:/my dev");
         let sent = c.build(Os::Windows, "me", true).unwrap();
-        assert_eq!(sent.line, "cd /d \"D:\\my dev\" && dir");
+        assert_eq!(sent.line, "cd /d \"D:\\my dev\" || exit 1 & dir");
 
         let several = cmd("$a = 1\necho \"été $a\"")
             .build(Os::Windows, "me", true)
@@ -409,6 +426,25 @@ mod tests {
         let mut c = cmd(&long);
         c.shell = Some("powershell");
         assert!(c.build(Os::Windows, "me", true).is_ok());
+    }
+
+    #[test]
+    fn a_shell_on_the_way_reads_commands() {
+        for (shell, text, feeds) in [
+            (None, "bash -s", true),
+            (None, "cd /x && sudo /bin/sh", true),
+            (None, "ssh web", true),
+            (None, "cat > run.sh", false),
+            (None, "sort | uniq -c", false),
+            (Some("bash"), "cat > x", false),
+            (Some("bash"), "cat | sh", true),
+            (Some("PowerShell"), "$input", false),
+            (Some("docker exec -i web sh"), "id", true),
+            (Some("python3"), "print(1)", false),
+        ] {
+            let command = Command { shell, ..cmd(text) };
+            assert_eq!(command.feeds_a_shell(), feeds, "{shell:?} {text}");
+        }
     }
 
     #[test]

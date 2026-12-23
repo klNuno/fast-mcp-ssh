@@ -4,13 +4,15 @@
 use std::future::pending;
 use std::io::{IsTerminal, Write};
 use std::path::PathBuf;
+use std::pin::pin;
 use std::sync::Arc;
 use std::time::Duration;
 
-use bytes::{Bytes, BytesMut};
+use bytes::Bytes;
 use clap::{Parser, Subcommand};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::time::{Instant, sleep_until};
+use tokio::sync::{Mutex, Notify, Semaphore};
+use tokio::time::sleep;
 use tracing_subscriber::EnvFilter;
 
 use crate::audit::{Entry, Record};
@@ -27,8 +29,12 @@ use crate::known_hosts::KnownHosts;
 use crate::tools::describe;
 use crate::{forward, hub, mcp, remote};
 
+/// Three years.
+const FOREVER: Duration = Duration::from_secs(100_000_000);
 /// What a job may still have to stop once this process is done.
 const LAST_JOBS: Duration = Duration::from_millis(500);
+/// How long a command that was stopped may take to end.
+const LAST_WORDS: Duration = Duration::from_secs(5);
 /// As `timeout(1)` answers when the time is up.
 const TIMED_OUT: i32 = 124;
 
@@ -69,8 +75,8 @@ enum Command {
     Job {
         id: Option<String>,
         /// Give up waiting after this many seconds; the job goes on
-        #[arg(short, long, value_name = "SECONDS")]
-        timeout: Option<f64>,
+        #[arg(short, long, value_name = "SECONDS", value_parser = seconds)]
+        timeout: Option<Duration>,
         /// Stop it
         #[arg(long)]
         kill: bool,
@@ -108,13 +114,18 @@ struct ExecArgs {
     #[arg(long)]
     shell: Option<String>,
     /// Stop the command after this many seconds, with exit code 124
-    #[arg(short, long, value_name = "SECONDS")]
-    timeout: Option<f64>,
+    #[arg(short, long, value_name = "SECONDS", value_parser = seconds)]
+    timeout: Option<Duration>,
     /// HOST or USER@HOST
     host: String,
     /// Several words are joined with spaces, as ssh does
     #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
     command: Vec<String>,
+}
+
+fn seconds(text: &str) -> Result<Duration, &'static str> {
+    let number = text.parse().map_err(|_| "not a number")?;
+    Duration::try_from_secs_f64(number).map_err(|_| "not a length of time")
 }
 
 /// Runs the program and never returns.
@@ -190,22 +201,32 @@ async fn run(cli: Cli) -> Result<i32> {
         return Ok(0);
     };
     let client = Arc::new(Client::new(Arc::clone(&config)));
-    let done = match command {
-        Command::Exec(args) => run_exec(&client, args).await,
-        Command::Copy { from, mut to } => {
-            if from.len() > 1 && !to.ends_with(['/', '\\']) {
-                to.push('/');
+    let done = act(command, config, &client).await;
+    client.shut_down(LAST_JOBS).await;
+    done
+}
+
+async fn act(command: Command, config: Arc<ConfigFile>, client: &Arc<Client>) -> Result<i32> {
+    match command {
+        Command::Exec(args) => run_exec(client, args).await,
+        Command::Copy { from, to } => {
+            let to = receiver(to, from.len() > 1);
+            let copies = async {
+                for from in &from {
+                    copy(client, from, &to).await?;
+                }
+                Ok(0)
+            };
+            tokio::select! {
+                done = copies => done,
+                code = interrupted() => Ok(code),
             }
-            for from in &from {
-                copy(&client, from, &to).await?;
-            }
-            Ok(0)
         }
-        Command::Job { id, timeout, kill } => job(&client, id, timeout, kill).await,
-        Command::Hosts => hosts(&client).await,
+        Command::Job { id, timeout, kill } => job(client, id, timeout, kill).await,
+        Command::Hosts => hosts(client).await,
         Command::Forward { host, to, port } => {
             let (_, target) = config.find(Some(&host))?;
-            let opened = forward::open(Arc::clone(&client), &target.host, &to, port).await?;
+            let opened = forward::open(Arc::clone(client), &target.host, &to, port).await?;
             say(&opened.local.to_string());
             opened.run().await;
             Ok(0)
@@ -221,9 +242,16 @@ async fn run(cli: Cli) -> Result<i32> {
             Ok(0)
         }
         Command::Hub => hub::serve(config).await.map(|()| 0),
-    };
-    client.shut_down(LAST_JOBS).await;
-    done
+    }
+}
+
+/// Where a copy goes. Several sources need a folder.
+fn receiver(mut to: String, several: bool) -> String {
+    if several && !to.ends_with(['/', '\\']) {
+        // `web:` is the home of the user there, and `web:/` is not.
+        to.push_str(if to.ends_with(':') { "./" } else { "/" });
+    }
+    to
 }
 
 async fn run_exec(client: &Client, args: ExecArgs) -> Result<i32> {
@@ -251,7 +279,7 @@ async fn run_exec(client: &Client, args: ExecArgs) -> Result<i32> {
         stdin: !args.no_stdin,
         raw: true,
     };
-    let entry = Entry::new(&loaded.config.defaults, &target, "exec", &cmd);
+    let entry = Entry::exec(&loaded.config.defaults, &target, command, None);
     let done = pipe(client, request, args.timeout).await;
     entry.end(Record {
         exit_code: done.as_ref().ok().copied(),
@@ -279,78 +307,101 @@ fn confirm(loaded: &Loaded, target: &Target, command: &str) -> Result<()> {
 }
 
 /// Joins a command to the stdin, stdout and stderr of this process.
-async fn pipe(client: &Client, request: Exec, limit: Option<f64>) -> Result<i32> {
-    let mut reading = request.stdin;
+async fn pipe(client: &Client, request: Exec, limit: Option<Duration>) -> Result<i32> {
+    let has_stdin = request.stdin;
     let (_, stream) = client.ask(&Request::Exec(request)).await?;
     let (r, w) = tokio::io::split(stream);
-    let (mut events, mut orders) = (FrameReader::new(r), Frames::new(w));
-    let (mut stdin, mut stdout) = (tokio::io::stdin(), tokio::io::stdout());
-    let mut stderr = tokio::io::stderr();
-    let deadline = limit.map(|s| Instant::now() + Duration::from_secs_f64(s.clamp(0.0, 1e8)));
-    let mut credit = STDIN_WINDOW;
-    let mut buf = BytesMut::new();
-    // Why the command is being stopped: the code to answer.
-    let mut stopped = None;
-    let end = loop {
-        buf.reserve(STDIN_WINDOW);
-        let time_is_up = async {
-            match deadline {
-                Some(at) if stopped.is_none() => sleep_until(at).await,
-                _ => pending().await,
+    let (mut events, orders) = (FrameReader::new(r), Mutex::new(Frames::new(w)));
+    // What may still leave ahead of what the host has taken.
+    let window = Semaphore::new(STDIN_WINDOW);
+    let unread = Notify::new();
+    let input = async {
+        let (mut stdin, mut buf) = (tokio::io::stdin(), vec![0; STDIN_WINDOW]);
+        while let Ok(n @ 1..) = stdin.read(&mut buf).await {
+            if let Ok(room) = window.acquire_many(n as u32).await {
+                room.forget();
             }
-        };
-        let event = tokio::select! {
-            event = events.event() => event?,
-            read = stdin.read_buf(&mut buf), if reading && credit > 0 => {
-                match read {
-                    Ok(n) if n > 0 => {
-                        // More than the credit can only be the size of one
-                        // read, which the host will take in time.
-                        credit = credit.saturating_sub(n);
-                        orders.order(&Order::Stdin(buf.split().freeze())).await?;
-                    }
-                    _ => {
-                        reading = false;
-                        orders.order(&Order::StdinEnd).await?;
-                    }
+            let piece = Order::Stdin(Bytes::copy_from_slice(&buf[..n]));
+            orders.lock().await.order(&piece).await?;
+        }
+        orders.lock().await.order(&Order::StdinEnd).await
+    };
+    let input = async {
+        if has_stdin {
+            // It fails once the command has ended, and `output` knows more.
+            let _ = input.await;
+        }
+        pending().await
+    };
+    let output = async {
+        let (mut stdout, mut stderr) = (tokio::io::stdout(), tokio::io::stderr());
+        loop {
+            let written = match events.event().await? {
+                Some(Event::Stdout(bytes)) => print(&mut stdout, bytes).await,
+                Some(Event::Stderr(bytes)) => print(&mut stderr, bytes).await,
+                Some(Event::Taken(n)) => {
+                    window.add_permits(n as usize);
+                    Ok(())
                 }
-                continue;
+                Some(Event::End(end)) => return code_of(&end),
+                Some(Event::Text(_) | Event::Skipped(_)) => Ok(()),
+                None => {
+                    return Err(Error::lost(
+                        "the SSH service stopped, and the command with it",
+                    ));
+                }
+            };
+            if written.is_err() {
+                unread.notify_one();
             }
-            () = time_is_up => {
-                stopped = Some(TIMED_OUT);
-                orders.order(&Order::Kill).await?;
-                continue;
-            }
-            _ = tokio::signal::ctrl_c() => {
-                stopped = Some(130);
-                orders.order(&Order::Kill).await?;
-                continue;
-            }
-        };
-        let written = match event {
-            Some(Event::Stdout(bytes)) => print(&mut stdout, bytes).await,
-            Some(Event::Stderr(bytes)) => print(&mut stderr, bytes).await,
-            Some(Event::Taken(n)) => {
-                credit += n as usize;
-                Ok(())
-            }
-            Some(Event::End(end)) => break end,
-            Some(Event::Text(_) | Event::Skipped(_)) => Ok(()),
-            None => {
-                return Err(Error::lost(
-                    "the SSH service stopped, and the command with it",
-                ));
-            }
-        };
-        // Nobody reads any more, as in `| head`.
-        if written.is_err() && stopped.is_none() {
-            stopped = Some(141);
-            orders.order(&Order::Kill).await?;
         }
     };
-    match stopped {
-        Some(code) => Ok(code),
-        None => code_of(&end),
+    let stop = async {
+        let time_is_up = async {
+            match limit {
+                Some(limit) => sleep(limit).await,
+                None => pending().await,
+            }
+        };
+        let code = tokio::select! {
+            () = time_is_up => TIMED_OUT,
+            code = interrupted() => code,
+            // Nobody reads any more, as in `| head`.
+            () = unread.notified() => 141,
+        };
+        let _ = orders.lock().await.order(&Order::Kill).await;
+        code
+    };
+    let mut output = pin!(output);
+    let code = tokio::select! {
+        done = &mut output => return done,
+        code = stop => code,
+        code = input => code,
+    };
+    // Its last words, unless nobody takes them.
+    tokio::select! {
+        _ = output => {}
+        () = sleep(LAST_WORDS) => {}
+        _ = interrupted() => {}
+    }
+    Ok(code)
+}
+
+/// Ends when this process is asked to, with the code to answer.
+async fn interrupted() -> i32 {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        if let Ok(mut terminate) = signal(SignalKind::terminate()) {
+            return tokio::select! {
+                Ok(()) = tokio::signal::ctrl_c() => 130,
+                _ = terminate.recv() => 143,
+            };
+        }
+    }
+    match tokio::signal::ctrl_c().await {
+        Ok(()) => 130,
+        Err(_) => pending().await,
     }
 }
 
@@ -380,6 +431,7 @@ fn code_of(end: &End) -> Result<i32> {
         Some(Exit::Lost(why)) => Err(Error::lost(why.clone())),
         Some(Exit::Killed) => Err(Error::lost("it did not stop when asked")),
         Some(Exit::Unknown) => Err(Error::lost("the host gave no exit code")),
+        Some(Exit::Refused) => Err(Error::connect("the host refused to run it")),
         None => Err(Error::lost("it still runs")),
     }
 }
@@ -425,7 +477,12 @@ async fn copy(client: &Client, from: &str, to: &str) -> Result<()> {
     Ok(())
 }
 
-async fn job(client: &Client, id: Option<String>, limit: Option<f64>, kill: bool) -> Result<i32> {
+async fn job(
+    client: &Client,
+    id: Option<String>,
+    limit: Option<Duration>,
+    kill: bool,
+) -> Result<i32> {
     let Some(id) = id else {
         for job in client.jobs(None).await? {
             say(&describe(&job));
@@ -435,7 +492,7 @@ async fn job(client: &Client, id: Option<String>, limit: Option<f64>, kill: bool
     let loaded = client.config.current()?;
     let status = Status::default();
     let wait = Wait {
-        limit: Duration::from_secs_f64(limit.unwrap_or(1e8).clamp(0.0, 1e8)),
+        limit: limit.unwrap_or(FOREVER).min(FOREVER),
         show: loaded.config.defaults.max_capture_bytes,
         part: Part::Ends,
         status: &status,
@@ -510,6 +567,15 @@ mod tests {
         let several = parse(&["a", "b", "web:c"]);
         assert_eq!(several, Some(("a b".into(), "web:c".into())));
         assert_eq!(parse(&["a"]), None);
+        for (to, several, place) in [
+            ("web:b", false, "web:b"),
+            ("web:b", true, "web:b/"),
+            ("web:b/", true, "web:b/"),
+            ("web:", true, "web:./"),
+            ("b", true, "b/"),
+        ] {
+            assert_eq!(receiver(to.into(), several), place);
+        }
     }
 
     #[test]

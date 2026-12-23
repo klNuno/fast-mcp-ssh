@@ -18,6 +18,7 @@ use russh_sftp::client::{Config as SftpConfig, SftpSession, fs as sftp_fs};
 use russh_sftp::protocol::{FileAttributes, OpenFlags, StatusCode};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::OnceCell;
+use tokio_util::task::TaskTracker;
 
 use crate::client::Client;
 use crate::config::{Loaded, Target};
@@ -26,7 +27,8 @@ use crate::error::{Error, Kind as ErrorKind, Result};
 use crate::exec::Status;
 use crate::guards::{CompiledGuards, resolve_local_path};
 use crate::output::{Kept, size};
-use crate::remote::Os;
+use crate::remote::{Os, quote};
+use crate::ssh_config::glob_match;
 
 const CHUNK: usize = 256 * 1024;
 /// Files copied at the same time inside a folder.
@@ -38,6 +40,7 @@ const MAX_IMAGE: u64 = 3_750_000;
 /// Neither do several that are larger than this together.
 const MAX_IMAGES: u64 = 4 * MAX_IMAGE;
 /// SFTP has one code, "Failure", for most of what goes wrong.
+const NO_NAME: &str = "a name it cannot have there";
 const REFUSED: &str =
     "the host refused, without saying why (disk full, file in use, or not a folder?)";
 
@@ -51,6 +54,8 @@ pub enum Side {
 pub struct Remote {
     /// The host as the caller names it.
     name: String,
+    /// Its name in the config.
+    host: String,
     sftp: SftpSession,
     os: Os,
     /// Asked for by the first path that depends on it.
@@ -58,6 +63,14 @@ pub struct Remote {
     /// Relative paths start here, or else from the home.
     cwd: Option<String>,
     guards: Arc<CompiledGuards>,
+    /// Where what a copy cut short has left gets removed.
+    work: TaskTracker,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Access {
+    Read,
+    Write,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -163,11 +176,13 @@ impl Remote {
         })?;
         Ok(Arc::new(Self {
             name,
+            host: target.host.clone(),
             sftp,
             os: ready.os,
             home: OnceCell::new(),
             cwd: cwd.map(str::to_string),
             guards: loaded.guards.for_host(&target.host),
+            work: client.work.clone(),
         }))
     }
 
@@ -283,8 +298,24 @@ fn split(path: &str) -> (&str, &str) {
     }
 }
 
-fn blocked(e: Error, path: &str) -> Error {
-    Error::new(e.kind, format!("{path}: {}", e.text))
+/// A real path of this machine as the rest of this file writes it. Windows
+/// gives `\\?\C:\x`, where a slash is a letter like any other.
+fn plain_path(real: &Path) -> String {
+    let text = real.to_string_lossy();
+    if !cfg!(windows) {
+        return text.into_owned();
+    }
+    let text = match text.strip_prefix(r"\\?\UNC\") {
+        Some(rest) => format!(r"\\{rest}"),
+        None => text.strip_prefix(r"\\?\").unwrap_or(&text).to_string(),
+    };
+    text.replace('\\', "/")
+}
+
+/// Whether a real path is a folder or something in it.
+fn is_within(path: &str, folder: &str) -> bool {
+    let rest = path.strip_prefix(folder.trim_end_matches('/'));
+    rest.is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
 }
 
 impl Side {
@@ -310,6 +341,33 @@ impl Side {
             Side::Local(_) => path.to_string(),
             Side::Remote(remote) => remote.shown(path).to_string(),
         }
+    }
+
+    fn is_windows(&self) -> bool {
+        match self {
+            Side::Local(_) => cfg!(windows),
+            Side::Remote(remote) => remote.os == Os::Windows,
+        }
+    }
+
+    /// Whether both are one machine, as far as names tell.
+    fn is_same_machine(&self, other: &Side) -> bool {
+        match (self, other) {
+            (Side::Local(_), Side::Local(_)) => true,
+            (Side::Remote(a), Side::Remote(b)) => a.host == b.host,
+            _ => false,
+        }
+    }
+
+    /// Whether a name that the other side lists can be one here. A host that
+    /// lies could otherwise have files written elsewhere.
+    fn accepts(&self, name: &str) -> bool {
+        const NOT_ON_WINDOWS: [char; 8] = ['\\', ':', '*', '?', '"', '<', '>', '|'];
+        if matches!(name, "" | "." | "..") || name.contains('/') {
+            return false;
+        }
+        // It also takes a dot or a space off the end of a name.
+        !self.is_windows() || !(name.contains(NOT_ON_WINDOWS) || name.ends_with(['.', ' ']))
     }
 
     /// Follows links. `None` when there is nothing there.
@@ -338,7 +396,12 @@ impl Side {
                     for entry in std::fs::read_dir(owned)? {
                         let entry = entry?;
                         let name = entry.file_name().to_string_lossy().into_owned();
-                        all.push((name, local_meta(&entry.metadata()?)));
+                        match entry.metadata() {
+                            Ok(meta) => all.push((name, local_meta(&meta))),
+                            // Gone since.
+                            Err(e) if absent(&e) => {}
+                            Err(e) => return Err(e),
+                        }
                     }
                     Ok(all)
                 });
@@ -364,6 +427,10 @@ impl Side {
                 .await
                 .map_err(|e| local_trouble(path, &e)),
             Side::Remote(remote) => {
+                // Most of the time the one above is there.
+                if remote.sftp.create_dir(path).await.is_ok() {
+                    return Ok(());
+                }
                 let mut missing = Vec::new();
                 let mut at = path.trim_end_matches('/');
                 while !at.is_empty() && self.stat(at).await?.is_none() {
@@ -382,50 +449,30 @@ impl Side {
         }
     }
 
-    async fn check_read(&self, path: &str) -> Result<()> {
-        let named = |e| blocked(e, &self.shown(path));
-        match self {
-            Side::Local(guards) => {
-                let real = resolve_local_path(path);
-                guards.check_local_read(&real).map_err(named)
-            }
-            Side::Remote(remote) => {
-                let guards = &remote.guards;
-                guards.check_sftp_read(path).map_err(named)?;
-                let real = remote.resolve(path).await?;
-                guards.check_sftp_read(&real).map_err(named)
-            }
+    /// What the guards say of a place, for `path` as it is: they do not see
+    /// where a link leads.
+    fn judge(&self, path: &str, access: Access) -> Result<()> {
+        match (self, access) {
+            (Side::Local(guards), Access::Read) => guards.check_local_read(Path::new(path)),
+            (Side::Local(guards), Access::Write) => guards.check_local_write(Path::new(path)),
+            (Side::Remote(remote), Access::Read) => remote.guards.check_sftp_read(path),
+            (Side::Remote(remote), Access::Write) => remote.guards.check_sftp_write(path),
         }
     }
 
-    /// Gives the place that a write there really reaches, links followed.
-    async fn check_write(&self, path: &str) -> Result<String> {
-        let named = |e| blocked(e, &self.shown(path));
-        match self {
-            Side::Local(guards) => {
-                let real = resolve_local_path(path);
-                guards.check_local_write(&real).map_err(named)?;
-                Ok(real.to_string_lossy().into_owned())
-            }
+    /// The place that `path` really is, links followed, if the guards let it
+    /// be read or written. All that is opened is opened by that name.
+    async fn reach(&self, path: &str, access: Access) -> Result<String> {
+        let named = |e: Error| Error::new(e.kind, format!("{}: {}", self.shown(path), e.text));
+        let real = match self {
+            Side::Local(_) => plain_path(&resolve_local_path(path)),
             Side::Remote(remote) => {
-                let guards = &remote.guards;
-                guards.check_sftp_write(path).map_err(named)?;
-                let real = remote.resolve(path).await?;
-                guards.check_sftp_write(&real).map_err(named)?;
-                Ok(real)
+                self.judge(path, access).map_err(named)?;
+                remote.resolve(path).await?
             }
-        }
-    }
-
-    /// Same as above for a file found in a folder that was checked: no link on
-    /// the way, so its name is enough.
-    fn allows(&self, path: &str, write: bool) -> bool {
-        match (self, write) {
-            (Side::Local(guards), false) => guards.check_local_read(Path::new(path)).is_ok(),
-            (Side::Local(guards), true) => guards.check_local_write(Path::new(path)).is_ok(),
-            (Side::Remote(remote), false) => remote.guards.check_sftp_read(path).is_ok(),
-            (Side::Remote(remote), true) => remote.guards.check_sftp_write(path).is_ok(),
-        }
+        };
+        self.judge(&real, access).map_err(named)?;
+        Ok(real)
     }
 
     async fn reader(&self, path: &str, size: u64) -> Result<Reader> {
@@ -450,17 +497,13 @@ impl Side {
     /// Creates a file, and the folder it goes to when there is none. It is
     /// never more open than `mode`, even while it is being written.
     async fn writer(&self, path: &str, mode: Option<u32>) -> Result<Writer> {
-        let folder = match self {
-            // The real paths of Windows have no slash.
-            Side::Local(_) => Path::new(path).parent().and_then(Path::to_str),
-            Side::Remote(_) => Some(split(path).0),
-        };
-        match (self.create(path, mode).await, folder) {
-            (Err(_), Some(folder)) if matches!(self.stat(folder).await, Ok(None)) => {
+        let folder = split(path).0;
+        match self.create(path, mode).await {
+            Err(_) if matches!(self.stat(folder).await, Ok(None)) => {
                 self.make_folder(folder).await?;
                 self.create(path, mode).await
             }
-            (created, _) => created,
+            created => created,
         }
     }
 
@@ -503,12 +546,42 @@ impl Side {
                 if sftp.posix_rename(from, to).await.map_err(trouble)? {
                     return Ok(());
                 }
-                // The plain rename of SFTP refuses to replace a file.
-                if sftp.rename(from, to).await.is_ok() {
+                let Err(refused) = sftp.rename(from, to).await else {
                     return Ok(());
+                };
+                // The plain rename of SFTP does not replace a file. That one
+                // steps aside, and comes back if this fails too.
+                let aside = partial_name(to);
+                if sftp.rename(to, &aside).await.is_err() {
+                    return Err(trouble(refused));
                 }
-                sftp.remove_file(to).await.map_err(trouble)?;
-                sftp.rename(from, to).await.map_err(trouble)
+                if let Err(e) = sftp.rename(from, to).await {
+                    let _ = sftp.rename(&aside, to).await;
+                    return Err(trouble(e));
+                }
+                let _ = sftp.remove_file(&aside).await;
+                Ok(())
+            }
+        }
+    }
+
+    /// Not every disk keeps modes: that is no error.
+    async fn set_mode(&self, path: &str, mode: u32) {
+        match self {
+            #[cfg(unix)]
+            Side::Local(_) => {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = std::fs::Permissions::from_mode(mode);
+                let _ = tokio::fs::set_permissions(path, mode).await;
+            }
+            #[cfg(not(unix))]
+            Side::Local(_) => {}
+            Side::Remote(remote) => {
+                let attrs = FileAttributes {
+                    permissions: Some(mode),
+                    ..FileAttributes::empty()
+                };
+                let _ = remote.sftp.set_metadata(path, attrs).await;
             }
         }
     }
@@ -544,6 +617,11 @@ impl Reader {
         };
         self.left = self.left.map(|left| left.saturating_sub(read as u64));
         Ok(read)
+    }
+
+    /// It ended before the size that was announced.
+    fn is_short(&self) -> bool {
+        self.left.is_some_and(|left| left > 0)
     }
 }
 
@@ -695,28 +773,90 @@ impl Drop for Partial<'_> {
         match self.side {
             Side::Local(_) => drop(std::fs::remove_file(&self.path)),
             Side::Remote(remote) => {
-                let (remote, path) = (Arc::clone(remote), std::mem::take(&mut self.path));
+                let (there, path) = (Arc::clone(remote), std::mem::take(&mut self.path));
                 if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-                    runtime.spawn(async move { drop(remote.sftp.remove_file(path).await) });
+                    let removal = async move { drop(there.sftp.remove_file(path).await) };
+                    remote.work.spawn_on(removal, &runtime);
                 }
             }
         }
     }
 }
 
-/// One file to copy, and what stands in its place now.
+/// A file or a folder to copy, and what stands in its place now. Both paths
+/// are the real ones: a link keeps pointing where it did, and the file behind
+/// it changes.
 struct Item {
     from: String,
     to: String,
-    /// Where `to` really is. A link keeps pointing where it did: the file
-    /// behind it changes.
-    place: String,
     meta: Meta,
     old: Option<Meta>,
     /// Set to the date of the source, so that it is known as the same next
     /// time. A file sent alone keeps the present date: what builds from it
     /// has to see that it changed.
     dated: bool,
+}
+
+impl Item {
+    fn is_folder(&self) -> bool {
+        self.meta.kind == Kind::Folder
+    }
+
+    /// Already there, as far as its size and its date tell.
+    fn is_same(&self) -> bool {
+        self.old.is_some_and(|old| {
+            old.kind == Kind::File
+                && old.size == self.meta.size
+                && old.mtime.is_some()
+                && old.mtime == self.meta.mtime
+        })
+    }
+
+    /// What keeps it from taking the place of what is there.
+    fn in_the_way(&self) -> Option<&'static str> {
+        match (self.is_folder(), self.old?.kind == Kind::Folder) {
+            (false, true) => Some("a folder is there"),
+            (true, false) => Some("a file is there"),
+            _ => None,
+        }
+    }
+
+    /// Follows the links of both sides. Gives the reason if it has to stay
+    /// behind.
+    async fn settle(&mut self, from: &Side, to: &Side) -> Result<Option<&'static str>> {
+        const PROTECTED: Option<&str> = Some("protected");
+        if self.meta.kind == Kind::Link {
+            let (meta, real) =
+                tokio::join!(from.stat(&self.from), from.reach(&self.from, Access::Read));
+            self.meta = match meta? {
+                None => return Ok(Some("broken link")),
+                Some(meta) if meta.kind == Kind::Folder => return Ok(Some("link to a folder")),
+                Some(meta) => meta,
+            };
+            self.from = match real {
+                Err(e) if e.kind == ErrorKind::Blocked => return Ok(PROTECTED),
+                real => real?,
+            };
+        }
+        if self.old.is_some_and(|old| old.kind == Kind::Link) {
+            self.to = match to.reach(&self.to, Access::Write).await {
+                Err(e) if e.kind == ErrorKind::Blocked => return Ok(PROTECTED),
+                real => real?,
+            };
+            self.old = to.stat(&self.to).await?;
+        }
+        Ok(match self.meta.kind {
+            Kind::Folder => self.in_the_way(),
+            Kind::File => {
+                let judged = from.judge(&self.from, Access::Read);
+                match judged.and_then(|()| to.judge(&self.to, Access::Write)) {
+                    Ok(()) => self.in_the_way(),
+                    Err(_) => PROTECTED,
+                }
+            }
+            Kind::Link | Kind::Other => Some("not a file"),
+        })
+    }
 }
 
 struct Copy<'a> {
@@ -753,11 +893,11 @@ pub async fn copy(
     } else {
         dest.to_string()
     };
-    let (meta, may_read, mut old, mut place) = tokio::join!(
+    let (meta, real, mut old, mut place) = tokio::join!(
         from.stat(source),
-        from.check_read(source),
+        from.reach(source, Access::Read),
         to.stat(&likely),
-        to.check_write(&likely)
+        to.reach(&likely, Access::Write)
     );
     let is_pattern = name.contains(['*', '?']);
     let meta = match meta {
@@ -771,9 +911,8 @@ pub async fn copy(
         }
         return Err(not_found(from, source).await);
     };
-    may_read?;
-    let is_folder = |m: &Meta| m.kind == Kind::Folder;
-    let folder_there = matches!(&old, Ok(Some(m)) if is_folder(m));
+    let real = real?;
+    let folder_there = matches!(&old, Ok(Some(m)) if m.kind == Kind::Folder);
     let target = match meta.kind {
         Kind::File if into || folder_there => join(dest, name),
         Kind::File => dest.to_string(),
@@ -786,27 +925,29 @@ pub async fn copy(
             )));
         }
     };
-    if target != likely {
-        (old, place) = tokio::join!(to.stat(&target), to.check_write(&target));
+    if target != dest && !to.accepts(name) {
+        return Err(Error::usage(format!(
+            "{}: '{name}' is {NO_NAME}, write the one to give it",
+            from.shown(source)
+        )));
     }
-    let (old, place) = (old?, place?);
-    let mut done = if is_folder(&meta) {
-        copy_folder(from, source, to, &target, status).await?
+    if target != likely {
+        (old, place) = tokio::join!(to.stat(&target), to.reach(&target, Access::Write));
+    }
+    let item = Item {
+        from: real,
+        to: place?,
+        meta,
+        old: old?,
+        dated: false,
+    };
+    if let Some(there) = item.in_the_way() {
+        return Err(Error::usage(format!("{}: {there}", to.shown(&target))));
+    }
+    let is_folder = item.is_folder();
+    let mut done = if is_folder {
+        copy_folder(from, to, item, status).await?
     } else {
-        if old.as_ref().is_some_and(is_folder) {
-            return Err(Error::usage(format!(
-                "{}: a folder is there, the file cannot take its place",
-                to.shown(&target)
-            )));
-        }
-        let item = Item {
-            from: source.to_string(),
-            to: target.clone(),
-            place,
-            meta,
-            old,
-            dated: false,
-        };
         let copy = Copy {
             from,
             to,
@@ -821,7 +962,7 @@ pub async fn copy(
             ..Copied::default()
         }
     };
-    done.is_folder = is_folder(&meta);
+    done.is_folder = is_folder;
     done.place = to.shown(&target);
     Ok(done)
 }
@@ -840,6 +981,10 @@ async fn copy_matching(
         ..Copied::default()
     };
     for (name, _) in matching(from, folder, pattern).await? {
+        if !to.accepts(&name) {
+            all.left.push(format!("{name} ({NO_NAME})"));
+            continue;
+        }
         let source = join(folder, &name);
         let one = Box::pin(copy(from, &source, to, &format!("{dest}/"), status)).await;
         match one {
@@ -871,20 +1016,7 @@ async fn matching(side: &Side, folder: &str, pattern: &str) -> Result<Vec<(Strin
 /// `*` and `?`, as in a shell: a name that starts with a dot has to be asked
 /// for.
 fn matches(pattern: &str, name: &str) -> bool {
-    fn at(p: &[char], n: &[char]) -> bool {
-        match (p.first(), n.first()) {
-            (None, None) => true,
-            (Some('*'), _) => at(&p[1..], n) || (!n.is_empty() && at(p, &n[1..])),
-            (Some('?'), Some(_)) => at(&p[1..], &n[1..]),
-            (Some(a), Some(b)) if a == b => at(&p[1..], &n[1..]),
-            _ => false,
-        }
-    }
-    if name.starts_with('.') && !pattern.starts_with('.') {
-        return false;
-    }
-    let (p, n): (Vec<_>, Vec<_>) = (pattern.chars().collect(), name.chars().collect());
-    at(&p, &n)
+    (pattern.starts_with('.') || !name.starts_with('.')) && glob_match(pattern, name)
 }
 
 /// Says what is there instead: it spares the caller a look around.
@@ -937,116 +1069,127 @@ fn closest_first(names: &mut [String], wanted: &str) {
     names.sort_by(|a, b| shared(b).cmp(&shared(a)).then_with(|| a.cmp(b)));
 }
 
-async fn copy_folder(
-    from: &Side,
-    source: &str,
-    to: &Side,
-    target: &str,
-    status: &Status,
-) -> Result<Copied> {
+async fn copy_folder(from: &Side, to: &Side, top: Item, status: &Status) -> Result<Copied> {
+    if from.is_same_machine(to) && is_within(&top.to, &top.from) {
+        return Err(Error::usage(format!(
+            "{}: inside the folder to copy",
+            to.shown(&top.to)
+        )));
+    }
+    let source = from.shown(&top.from);
     let mut done = Copied::default();
-    let mut items = Vec::new();
-    let mut folders = vec![String::new()];
-    to.make_folder(target).await?;
+    let mut files = Vec::new();
+    // The folders to create, level by level, once all is read. Under another
+    // name of the same machine the copy can still go inside its source: it
+    // would never see the end of it.
+    let mut missing = Vec::new();
+    let (mut folders, mut walked) = (vec![(String::new(), top)], 0);
     // One level at a time, so that the listings of a level travel together.
     while !folders.is_empty() {
-        let level: Vec<_> = stream::iter(folders.drain(..))
-            .map(|at| async move {
-                let (a, b) = (join(source, &at), join(target, &at));
-                let (new, old) = tokio::try_join!(from.list(&a), to.list(&b))?;
-                Ok::<_, Error>((at, new, old))
-            })
-            .buffer_unordered(AT_ONCE)
-            .try_collect()
-            .await?;
-        for (at, new, old) in level {
-            let old: HashMap<_, _> = old.into_iter().collect();
-            for (name, mut meta) in new {
-                let path = join(&at, &name).trim_start_matches('/').to_string();
-                let (a, b) = (join(source, &path), join(target, &path));
-                if meta.kind == Kind::Link {
-                    match from.stat(&a).await? {
-                        Some(real) if real.kind == Kind::File => {
-                            if from.check_read(&a).await.is_err() {
-                                done.left.push(format!("{path} (protected)"));
-                                continue;
-                            }
-                            meta = real;
-                        }
-                        Some(_) => {
-                            done.left.push(format!("{path} (link to a folder)"));
-                            continue;
-                        }
-                        None => {
-                            done.left.push(format!("{path} (broken link)"));
-                            continue;
-                        }
-                    }
-                }
-                let mut old = old.get(&name).copied();
-                let mut place = b.clone();
-                if old.is_some_and(|m| m.kind == Kind::Link) {
-                    // Writing there ends up somewhere else: judge that place.
-                    place = to.check_write(&b).await?;
-                    old = to.stat(&b).await?;
-                }
-                match meta.kind {
-                    Kind::Folder => {
-                        if old.is_none() {
-                            to.make_folder(&b).await?;
-                        }
-                        folders.push(path);
-                    }
-                    Kind::File if !from.allows(&a, false) || !to.allows(&b, true) => {
-                        done.left.push(format!("{path} (protected)"));
-                    }
-                    Kind::File if is_same(&meta, old.as_ref()) => done.same += 1,
-                    Kind::File => items.push(Item {
-                        from: a,
-                        to: b,
-                        place,
-                        meta,
-                        old,
-                        dated: true,
-                    }),
-                    _ => done.left.push(format!("{path} (not a file)")),
+        let level = std::mem::take(&mut folders).into_iter();
+        let mut level = stream::iter(level.map(|(path, folder)| async move {
+            let found = content(from, to, &path, &folder).await?;
+            Ok::<_, Error>((folder, found))
+        }))
+        .buffered(AT_ONCE);
+        let mut new = Vec::new();
+        while let Some((folder, found)) = level.try_next().await? {
+            for (path, item) in found {
+                match item {
+                    Err(why) => done.left.push(format!("{path} ({why})")),
+                    Ok(item) if item.is_folder() => folders.push((path, item)),
+                    Ok(item) if item.is_same() => done.same += 1,
+                    Ok(item) => files.push(item),
                 }
             }
-            if items.len() > MAX_FILES {
+            if folder.old.is_none() {
+                new.push(folder);
+            }
+            walked += 1;
+            if files.len() + folders.len() + walked > MAX_FILES {
                 return Err(Error::usage(format!(
-                    "more than {MAX_FILES} files in {}: pack them with tar first",
-                    from.shown(source)
+                    "more than {MAX_FILES} files in {source}: pack them with tar first"
                 )));
             }
         }
+        missing.push(new);
     }
     let copy = Copy {
         from,
         to,
         status,
         bytes: AtomicU64::new(0),
-        total: items.iter().map(|i| i.meta.size).sum(),
+        total: files.iter().map(|file| file.meta.size).sum(),
     };
-    done.files = items.len() as u64;
-    stream::iter(0..items.len())
-        .map(|i| copy.file(&items[i]))
+    for level in &missing {
+        stream::iter(0..level.len())
+            .map(|i| copy.folder(&level[i]))
+            .buffer_unordered(AT_ONCE)
+            .try_collect::<()>()
+            .await?;
+    }
+    stream::iter(0..files.len())
+        .map(|i| copy.file(&files[i]))
         .buffer_unordered(AT_ONCE)
         .try_collect::<()>()
         .await?;
+    done.files = files.len() as u64;
     done.bytes = copy.bytes.into_inner();
     Ok(done)
 }
 
-fn is_same(new: &Meta, old: Option<&Meta>) -> bool {
-    old.is_some_and(|old| {
-        old.kind == Kind::File
-            && old.size == new.size
-            && old.mtime.is_some()
-            && old.mtime == new.mtime
-    })
+/// What a folder holds: the names from the top of the copy, with what to copy
+/// or the reason why it stays behind.
+async fn content(
+    from: &Side,
+    to: &Side,
+    path: &str,
+    folder: &Item,
+) -> Result<Vec<(String, Result<Item, &'static str>)>> {
+    let there = async {
+        match folder.old {
+            Some(_) => to.list(&folder.to).await,
+            None => Ok(Vec::new()),
+        }
+    };
+    let (new, old) = tokio::try_join!(from.list(&folder.from), there)?;
+    let old: HashMap<_, _> = old.into_iter().collect();
+    let found = new.into_iter().map(|(name, meta)| {
+        let mut item = Item {
+            from: join(&folder.from, &name),
+            to: join(&folder.to, &name),
+            meta,
+            old: old.get(&name).copied(),
+            dated: true,
+        };
+        async move {
+            let left = match to.accepts(&name) {
+                true => item.settle(from, to).await?,
+                false => Some(NO_NAME),
+            };
+            let path = match path {
+                "" => name,
+                path => format!("{path}/{name}"),
+            };
+            Ok((path, left.map_or(Ok(item), Err)))
+        }
+    });
+    stream::iter(found).buffered(AT_ONCE).try_collect().await
 }
 
 impl Copy<'_> {
+    async fn folder(&self, item: &Item) -> Result<()> {
+        self.to.make_folder(&item.to).await?;
+        if self.from.has_modes() && self.to.has_modes() {
+            // There are files to write in it.
+            let mode = item.meta.mode.map(|mode| mode & 0o777 | 0o700);
+            if let Some(mode) = mode.filter(|mode| *mode != 0o755) {
+                self.to.set_mode(&item.to, mode).await;
+            }
+        }
+        Ok(())
+    }
+
     async fn file(&self, item: &Item) -> Result<()> {
         let mut reader = self.from.reader(&item.from, item.meta.size).await?;
         let mut buf = BytesMut::with_capacity(CHUNK);
@@ -1054,7 +1197,7 @@ impl Copy<'_> {
         let mut len = reader.read(&mut buf).await.map_err(read)?;
         let mut partial = Partial {
             side: self.to,
-            path: partial_name(&item.place),
+            path: partial_name(&item.to),
             done: false,
         };
         let mode = self.mode(item, &buf);
@@ -1068,10 +1211,18 @@ impl Copy<'_> {
             buf.clear();
             len = reader.read(&mut buf).await.map_err(read)?;
         }
+        // The files of /sys announce more than they hold, and that is all.
+        if reader.is_short() {
+            let now = self.from.stat(&item.from).await?;
+            if now.is_none_or(|now| now.size != item.meta.size) {
+                let e = std::io::Error::other("it changed while it was copied, try again");
+                return Err(self.failed(self.from, &item.from, &e));
+            }
+        }
         let mtime = item.meta.mtime.filter(|_| item.dated);
         let owner = item.old.and_then(|old| old.owner);
         writer.finish(mode, mtime, owner).await.map_err(write)?;
-        self.to.rename(&partial.path, &item.place).await?;
+        self.to.rename(&partial.path, &item.to).await?;
         partial.done = true;
         Ok(())
     }
@@ -1140,11 +1291,11 @@ pub async fn to_show(remote: &Arc<Remote>, path: &str) -> Result<(Vec<String>, u
 pub async fn show(remote: &Arc<Remote>, path: &str, limit: usize, images: u64) -> Result<Shown> {
     let side = Side::Remote(Arc::clone(remote));
     let path = side.absolute(path).await?;
-    let (meta, may_read) = tokio::join!(side.stat(&path), side.check_read(&path));
+    let (meta, real) = tokio::join!(side.stat(&path), side.reach(&path, Access::Read));
     let Some(meta) = meta? else {
         return Err(not_found(&side, &path).await);
     };
-    may_read?;
+    let real = real?;
     let shown = side.shown(&path);
     if meta.kind != Kind::File {
         return Err(Error::usage(format!(
@@ -1152,7 +1303,7 @@ pub async fn show(remote: &Arc<Remote>, path: &str, limit: usize, images: u64) -
         )));
     }
     let failed = |e: std::io::Error| Error::failed(format!("{shown}: {e}"));
-    let mut reader = side.reader(&path, meta.size).await?;
+    let mut reader = side.reader(&real, meta.size).await?;
     let mut buf = BytesMut::with_capacity(CHUNK);
     while buf.len() < 16 && reader.read(&mut buf).await.map_err(failed)? > 0 {}
     if let Some(mime) = image(&buf) {
@@ -1185,11 +1336,15 @@ pub async fn show(remote: &Arc<Remote>, path: &str, limit: usize, images: u64) -
         }
     }
     let text = kept.text(|from, length| {
-        format!(
-            "[... {} cut: `tail -c +{} {shown} | head -c {limit}` shows them ...]",
-            size(length),
-            from + 1
-        )
+        let how = match remote.os {
+            Os::Posix => format!(
+                "`tail -c +{} {} | head -c {limit}` shows them",
+                from + 1,
+                quote(&shown)
+            ),
+            Os::Windows => "copy it to a local path to read them".to_string(),
+        };
+        format!("[... {} cut: {how} ...]", size(length))
     });
     Ok(Shown::Text(text))
 }
@@ -1254,6 +1409,14 @@ mod tests {
         /// The mode that the last new file started with.
         mode: Option<u32>,
         full: bool,
+        /// Its rename does not replace a file.
+        old: bool,
+        /// No file with this content gets another name.
+        stuck: Option<&'static str>,
+        /// What `/box` says it holds.
+        names: Vec<&'static str>,
+        /// The sizes it gives, the last one first, instead of the real ones.
+        sizes: Vec<u64>,
     }
 
     impl Fake {
@@ -1270,11 +1433,13 @@ mod tests {
             server::run(far, self.clone()).await;
             Arc::new(Remote {
                 name: "web".into(),
+                host: "web".into(),
                 sftp: SftpSession::new(near).await.unwrap(),
                 os,
                 home: OnceCell::new(),
                 cwd: cwd.map(str::to_string),
                 guards: guards(),
+                work: TaskTracker::new(),
             })
         }
 
@@ -1282,6 +1447,21 @@ mod tests {
             let mut disk = self.0.lock().unwrap();
             disk.asked.push(request);
             act(&mut disk)
+        }
+
+        fn set(&self, change: impl FnOnce(&mut Disk)) {
+            change(&mut self.0.lock().unwrap());
+        }
+
+        /// The files once `count` are left: some go after the answer.
+        async fn files(&self, count: usize) -> HashMap<String, Vec<u8>> {
+            for _ in 0..100 {
+                if self.0.lock().unwrap().files.len() == count {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            self.0.lock().unwrap().files.clone()
         }
 
         /// What was asked since the last look.
@@ -1312,8 +1492,10 @@ mod tests {
 
         async fn init(&mut self, _: u32, _: HashMap<String, String>) -> Result<Version, Code> {
             let mut version = Version::new();
-            let rename = "posix-rename@openssh.com".to_string();
-            version.extensions.insert(rename, "1".into());
+            if !self.0.lock().unwrap().old {
+                let rename = "posix-rename@openssh.com".to_string();
+                version.extensions.insert(rename, "1".into());
+            }
             Ok(version)
         }
 
@@ -1325,13 +1507,52 @@ mod tests {
         }
 
         async fn stat(&mut self, id: u32, path: String) -> Result<Attrs, Code> {
-            let size = self.note("stat", |disk| disk.files.get(&path).map(Vec::len));
+            let size = self.note("stat", |disk| {
+                let size = disk.files.get(&path)?.len() as u64;
+                Some(disk.sizes.pop().unwrap_or(size))
+            });
+            let (size, mode) = match size {
+                None if path == "/box" => (0, 0o040_755),
+                size => (size.ok_or(Code::NoSuchFile)?, 0o100_640),
+            };
             let attrs = FileAttributes {
-                size: Some(size.ok_or(Code::NoSuchFile)? as u64),
-                permissions: Some(0o100_640),
+                size: Some(size),
+                permissions: Some(mode),
                 ..FileAttributes::empty()
             };
             Ok(Attrs { id, attrs })
+        }
+
+        async fn opendir(&mut self, id: u32, path: String) -> Result<Handle, Code> {
+            assert_eq!(path, "/box");
+            let handle = path.into();
+            Ok(Handle { id, handle })
+        }
+
+        async fn readdir(&mut self, id: u32, _: SftpHandle) -> Result<Name, Code> {
+            let names = std::mem::take(&mut self.0.lock().unwrap().names);
+            if names.is_empty() {
+                return Err(Code::Eof);
+            }
+            let attrs = FileAttributes {
+                size: Some(4),
+                permissions: Some(0o100_640),
+                ..FileAttributes::empty()
+            };
+            let files = names.into_iter().map(|name| File::new(name, attrs.clone()));
+            let files = files.collect();
+            Ok(Name { id, files })
+        }
+
+        async fn rename(&mut self, id: u32, from: String, to: String) -> Result<Outcome, Code> {
+            let mut disk = self.0.lock().unwrap();
+            let stuck = disk.stuck.map(str::as_bytes);
+            if disk.files.contains_key(&to) || disk.files.get(&from).map(Vec::as_slice) == stuck {
+                return Err(Code::Failure);
+            }
+            let file = disk.files.remove(&from).ok_or(Code::NoSuchFile)?;
+            disk.files.insert(to, file);
+            fine(id)
         }
 
         async fn open(
@@ -1460,16 +1681,87 @@ mod tests {
             "{e}"
         );
         // What was sent of it goes away too.
-        for _ in 0..100 {
-            if fake.0.lock().unwrap().files.len() == 1 {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
+        assert_eq!(fake.files(1).await, one("/srv/a", "old"));
+    }
+
+    fn one(path: &str, content: &str) -> HashMap<String, Vec<u8>> {
+        HashMap::from([(path.to_string(), content.into())])
+    }
+
+    #[tokio::test]
+    async fn a_file_is_replaced_even_by_a_host_that_only_renames() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("a");
+        std::fs::write(&a, "new").unwrap();
+        let fake = Fake::with("/srv/a", "old");
+        fake.set(|disk| {
+            disk.old = true;
+            disk.stuck = Some("new");
+        });
+        let web = Side::Remote(fake.remote(Os::Posix, None).await);
+        let send = async || copy(&local(), &slashed(&a), &web, "/srv/a", &Status::default()).await;
+        // The old one was out of the way, and is back.
+        let e = send().await.unwrap_err();
+        assert!(e.text.starts_with("web:/srv/a: the host refused"), "{e}");
+        assert_eq!(fake.files(1).await, one("/srv/a", "old"));
+        fake.set(|disk| disk.stuck = Some(""));
+        send().await.unwrap();
+        assert_eq!(fake.files(1).await, one("/srv/a", "new"));
+    }
+
+    #[tokio::test]
+    async fn a_file_cut_while_it_is_read_is_not_taken_for_whole() {
+        let dir = tempfile::tempdir().unwrap();
+        let to = slashed(&dir.path().join("a"));
+        let fake = Fake::with("/srv/a", "abc");
+        let web = Side::Remote(fake.remote(Os::Posix, None).await);
+        fake.set(|disk| disk.sizes = vec![3, 10]);
+        let got = copy(&web, "/srv/a", &local(), &to, &Status::default()).await;
+        let e = got.unwrap_err();
+        assert!(e.text.contains("it changed while it was copied"), "{e}");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+        // A file of /sys always says that it has a page.
+        fake.set(|disk| disk.sizes = vec![4096, 4096]);
+        let got = copy(&web, "/srv/a", &local(), &to, &Status::default()).await;
+        assert_eq!(got.unwrap().bytes, 3);
+    }
+
+    #[tokio::test]
+    async fn a_host_cannot_name_its_files_out_of_the_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let into = slashed(&dir.path().join("in"));
+        let fake = Fake::with("/box/ok", "fine");
+        let web = Side::Remote(fake.remote(Os::Posix, None).await);
+        for source in ["/box", "/box/*"] {
+            fake.set(|disk| disk.names = vec!["ok", "../evil", "sub/evil", "x/.."]);
+            let got = copy(&web, source, &local(), &into, &Status::default()).await;
+            let got = got.unwrap();
+            assert_eq!(got.files, 1, "{source}");
+            let left = got
+                .left
+                .iter()
+                .filter(|left| left.ends_with("(a name it cannot have there)"));
+            assert!(left.count() >= 2, "{:?}", got.left);
+            assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+            assert_eq!(std::fs::read_dir(&into).unwrap().count(), 1);
+            std::fs::remove_dir_all(&into).unwrap();
         }
-        assert_eq!(
-            fake.0.lock().unwrap().files,
-            HashMap::from([("/srv/a".to_string(), b"old".to_vec())])
-        );
+        let pc = Side::Remote(fake.remote(Os::Windows, None).await);
+        for (name, posix, windows) in [
+            ("a b.txt", true, true),
+            (".bashrc", true, true),
+            ("..", false, false),
+            ("a/b", false, false),
+            (r"..\evil", true, false),
+            ("a:b", true, false),
+            (".bashrc.", true, false),
+        ] {
+            assert_eq!(
+                (web.accepts(name), pc.accepts(name)),
+                (posix, windows),
+                "{name}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -1559,6 +1851,94 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_folder_does_not_go_inside_itself() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = slashed(dir.path());
+        std::fs::create_dir(dir.path().join("src")).unwrap();
+        std::fs::write(dir.path().join("src/a"), "a").unwrap();
+        let src = format!("{d}/src");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("src", dir.path().join("other")).unwrap();
+        let inside = ["src", "src/in", "src/in/deep/", "src/../src/in"];
+        for to in inside.into_iter().chain(cfg!(unix).then_some("other/in")) {
+            let e = run(&src, &format!("{d}/{to}")).await.unwrap_err();
+            assert!(e.text.ends_with("inside the folder to copy"), "{to}: {e}");
+        }
+        // Only its name starts like the other.
+        assert_eq!(run(&src, &format!("{d}/src2")).await.unwrap().files, 1);
+        assert_eq!(std::fs::read_dir(&src).unwrap().count(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_file_and_a_folder_do_not_replace_each_other() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = slashed(dir.path());
+        for folder in ["src/b", "out/a"] {
+            std::fs::create_dir_all(dir.path().join(folder)).unwrap();
+        }
+        for file in ["src/a", "src/b/x", "src/c", "out/b"] {
+            std::fs::write(dir.path().join(file), file).unwrap();
+        }
+        let mut done = run(&format!("{d}/src"), &format!("{d}/out")).await.unwrap();
+        done.left.sort();
+        assert_eq!(done.left, ["a (a folder is there)", "b (a file is there)"]);
+        assert_eq!(done.files, 1);
+        let e = run(&format!("{d}/src"), &format!("{d}/out/b")).await;
+        assert!(e.unwrap_err().text.ends_with("out/b: a file is there"));
+        let e = run(&format!("{d}/src/a"), &format!("{d}/out/")).await;
+        assert!(e.unwrap_err().text.ends_with("out/a: a folder is there"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn links_are_judged_by_where_they_lead() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let (d, at) = (slashed(dir.path()), |name: &str| dir.path().join(name));
+        for folder in [".ssh", "src/sub", "out", "real"] {
+            std::fs::create_dir_all(at(folder)).unwrap();
+        }
+        std::fs::write(at(".ssh/id_rsa"), "secret").unwrap();
+        std::fs::write(at(".ssh/config"), "mine").unwrap();
+        for file in ["src/plain", "src/config", "src/sub/x", "real/file"] {
+            std::fs::write(at(file), file).unwrap();
+        }
+        symlink("../.ssh/id_rsa", at("src/key")).unwrap();
+        symlink("../real/file", at("src/linked")).unwrap();
+        symlink("../real", at("src/folder")).unwrap();
+        symlink("nowhere", at("src/gone")).unwrap();
+        // There, one leads to a protected place and the other does not.
+        symlink("../.ssh/config", at("out/config")).unwrap();
+        symlink("../real/other", at("out/plain")).unwrap();
+        let mut done = run(&format!("{d}/src"), &format!("{d}/out")).await.unwrap();
+        done.left.sort();
+        assert_eq!(
+            done.left,
+            [
+                "config (protected)",
+                "folder (link to a folder)",
+                "gone (broken link)",
+                "key (protected)"
+            ]
+        );
+        assert_eq!(done.files, 3);
+        let read = |name: &str| std::fs::read_to_string(at(name)).unwrap();
+        assert_eq!(read(".ssh/config"), "mine");
+        assert_eq!(
+            (read("out/linked"), read("real/other")),
+            ("real/file".into(), "src/plain".into())
+        );
+        assert!(at("out/plain").is_symlink());
+        // A link on the way to the copy, or none of the folders yet.
+        symlink(".ssh", at("way")).unwrap();
+        for to in ["way/config", "way/new/deep/"] {
+            let e = run(&format!("{d}/src/plain"), &format!("{d}/{to}")).await;
+            assert_eq!(e.unwrap_err().kind, ErrorKind::Blocked, "{to}");
+        }
+        assert_eq!(read(".ssh/config"), "mine");
+    }
+
+    #[tokio::test]
     async fn a_pattern_copies_what_it_names() {
         let dir = tempfile::tempdir().unwrap();
         let d = slashed(dir.path());
@@ -1628,6 +2008,13 @@ mod tests {
                 .is_symlink()
         );
         assert_eq!(std::fs::read(dir.path().join("copy")).unwrap(), b"new");
+        // A folder closed to others stays closed, and can be filled.
+        std::fs::create_dir_all(dir.path().join("src/closed")).unwrap();
+        std::fs::write(dir.path().join("src/closed/x"), "x").unwrap();
+        set("src/closed", 0o500);
+        run(&format!("{d}/src"), &format!("{d}/out")).await.unwrap();
+        assert_eq!(mode("out/closed"), 0o700);
+        set("src/closed", 0o700);
     }
 
     #[test]

@@ -126,7 +126,7 @@ class Smoke:
             self.check("a job starts in the background", False, text)
 
     def guards(self) -> None:
-        text = self.run("rm -rf /etc")
+        text = self.run("false && rm -rf /etc")
         self.check("a guard speaks first", text.startswith("blocked by guard"), text)
         # Matches the default `reboot` pattern and does nothing.
         call = {

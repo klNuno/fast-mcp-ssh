@@ -32,7 +32,7 @@ const NEWS: Duration = Duration::from_secs(10);
 const LIST_TTL_MS: u64 = 3_600_000;
 /// Once the client has closed stdin: what a call under way has to end, then
 /// what the commands left running have to stop. A client kills after 3 s.
-const LAST_CALLS: Duration = Duration::from_secs(2);
+const LAST_CALLS: Duration = Duration::from_millis(1500);
 const LAST_JOBS: Duration = Duration::from_millis(500);
 
 #[derive(Clone)]
@@ -74,11 +74,14 @@ impl ServerHandler for Server {
         request: CallToolRequestParams,
         ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
-        let done = tokio::select! {
-            done = self.call(request, &ctx) => done,
-            // Dropping the call stops its command.
-            () = ctx.ct.cancelled() => Err(Error::failed("cancelled")),
+        let call = async {
+            tokio::select! {
+                done = self.call(request, &ctx) => done,
+                // Dropping the call stops its command.
+                () = ctx.ct.cancelled() => Err(Error::failed("cancelled")),
+            }
         };
+        let done = self.tools.client.work.track_future(call).await;
         Ok(done.unwrap_or_else(|e| CallToolResult::error(vec![ContentBlock::text(e.text)]).into()))
     }
 }
@@ -113,8 +116,9 @@ impl Server {
             "forward" => tools.forward(&tools::read("forward", args)?).await?,
             other => {
                 return Err(Error::usage(format!(
-                    "no tool '{other}': `exec` runs commands and copies files, `job` waits for \
-                     the long ones, `forward` opens a port"
+                    "no tool '{other}': `exec` runs commands and copies files, with `put` \
+                     {{\"local\": \"remote\"}} before the command and `get` {{\"remote\": \
+                     \"local\"}} after it. `job` waits for the long ones, `forward` opens a port"
                 )));
             }
         };
@@ -189,11 +193,13 @@ pub async fn serve(config: Arc<ConfigFile>) -> Result<()> {
         Err(_) if gone.is_cancelled() => return Ok(()),
         Err(e) => return Err(Error::failed(e.to_string())),
     };
+    let calls = service.cancellation_token();
     let mut waiting = pin!(service.waiting());
     tokio::select! {
         _ = &mut waiting => {}
         () = leaving(&gone) => drop(timeout(LAST_CALLS, waiting).await),
     }
+    calls.cancel();
     tools.client.shut_down(LAST_JOBS).await;
     Ok(())
 }

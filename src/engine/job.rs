@@ -21,6 +21,8 @@ use crate::remote::{self, Os};
 /// How long a command has to end after SIGTERM, then after SIGKILL.
 const TERM_GRACE: Duration = Duration::from_secs(2);
 const KILL_GRACE: Duration = Duration::from_secs(1);
+/// The first of them when this process is leaving too.
+const LAST_GRACE: Duration = Duration::from_millis(300);
 /// A command that has exited while a process it left behind keeps its output
 /// open is over for its caller after this much silence.
 const QUIET: Duration = Duration::from_millis(400);
@@ -34,6 +36,8 @@ pub struct Job {
     state: Mutex<State>,
     changed: Notify,
     stop: CancellationToken,
+    /// Ends every command.
+    closing: CancellationToken,
 }
 
 struct State {
@@ -46,6 +50,8 @@ struct State {
     over: bool,
     last_output: Instant,
     last_seen: Instant,
+    /// A client has got its end.
+    told: bool,
 }
 
 /// What a follower that stands at some position gets next.
@@ -76,13 +82,13 @@ pub struct Stdin {
 }
 
 impl Job {
-    /// Cancelling `stop` ends the command.
+    /// Cancelling `closing` ends the command, as it does all others.
     pub fn new(
         id: String,
         request: Exec,
         os: Os,
         keep: usize,
-        stop: CancellationToken,
+        closing: &CancellationToken,
     ) -> Arc<Self> {
         let now = Instant::now();
         Arc::new(Self {
@@ -98,9 +104,11 @@ impl Job {
                 over: false,
                 last_output: now,
                 last_seen: now,
+                told: false,
             }),
             changed: Notify::new(),
-            stop,
+            stop: closing.child_token(),
+            closing: closing.clone(),
         })
     }
 
@@ -129,6 +137,15 @@ impl Job {
     /// The command itself has ended.
     pub fn has_exited(&self) -> bool {
         self.state().exit.is_some()
+    }
+
+    pub fn is_told(&self) -> bool {
+        self.state().told
+    }
+
+    /// Takes note that a client has got the end. False when one had before.
+    pub fn tell(&self) -> bool {
+        !std::mem::replace(&mut self.state().told, true)
     }
 
     /// Bytes of output held, and time since someone last looked.
@@ -238,6 +255,7 @@ impl Stopper {
     async fn act(&mut self, job: &Job, write: &ChannelWriteHalf<Msg>, lease: &Lease) -> bool {
         self.step += 1;
         let (signal, grace) = match self.step {
+            1 if job.closing.is_cancelled() => (Sig::TERM, LAST_GRACE),
             1 => (Sig::TERM, TERM_GRACE),
             2 => (Sig::KILL, KILL_GRACE),
             _ => return false,
@@ -265,7 +283,7 @@ pub async fn run(
     mut read: ChannelReadHalf,
     write: Arc<ChannelWriteHalf<Msg>>,
     sink: Sink,
-    lease: Lease,
+    mut lease: Lease,
     mut tells_group: bool,
 ) {
     let mut stopper = Stopper {
@@ -302,9 +320,7 @@ pub async fn run(
             Some(ChannelMsg::ExitSignal { signal_name, .. }) => {
                 job.exited(Exit::Signal(signal(&signal_name)));
             }
-            Some(ChannelMsg::Failure) => {
-                break Exit::Lost("the host refused to run a command".into());
-            }
+            Some(ChannelMsg::Failure) => break Exit::Refused,
             Some(ChannelMsg::Eof) => eof = true,
             Some(ChannelMsg::Close) => break Exit::Unknown,
             Some(_) => {}
@@ -315,6 +331,7 @@ pub async fn run(
         }
     };
     drop(sink);
+    lease.ends();
     job.finish(otherwise);
     // The place is free once the host has closed its side too.
     let _ = write.close().await;
@@ -324,19 +341,19 @@ pub async fn run(
 }
 
 async fn output(job: &Job, sink: &Sink, source: Source, data: Bytes) {
-    match sink {
-        Sink::Log => job.print(source, &data),
-        Sink::Client(client) => {
-            let event = match source {
-                Source::Stdout => Event::Stdout(data),
-                Source::Stderr => Event::Stderr(data),
-            };
-            job.state().last_output = Instant::now();
-            tokio::select! {
-                _ = client.send(event) => {}
-                () = job.stop.cancelled() => {}
-            }
-        }
+    let client = match sink {
+        Sink::Log => return job.print(source, &data),
+        Sink::Client(client) => client,
+    };
+    let event = match source {
+        Source::Stdout => Event::Stdout(data),
+        Source::Stderr => Event::Stderr(data),
+    };
+    // The host is told to wait by leaving what it sends unread.
+    tokio::select! {
+        biased;
+        _ = client.send(event) => {}
+        () = job.stop.cancelled() => {}
     }
 }
 
@@ -506,7 +523,9 @@ impl Job {
         frames.flush().await
     }
 
-    /// Sends a client the untouched output as it comes, then the end.
+    /// Sends a client the untouched output as it comes, then the end. As
+    /// with `ssh`, that is once nothing holds the output open any more: the
+    /// exit code may come before the last of it.
     pub async fn follow_raw(
         &self,
         mut output: mpsc::Receiver<Event>,
@@ -517,11 +536,6 @@ impl Job {
         let mut reader = FrameReader::new(r);
         let mut frames = Frames::new(w);
         loop {
-            let quiet = {
-                let state = self.state();
-                let since = state.last_output.max(state.exited_at);
-                (state.exit.is_some() && !state.over).then_some(since + QUIET)
-            };
             let sent = tokio::select! {
                 biased;
                 event = output.recv() => match event {
@@ -547,13 +561,6 @@ impl Job {
                     Some(left) => return left,
                     None => Ok(()),
                 },
-                () = self.changed.notified(), if quiet.is_none() => Ok(()),
-                () = sleep_until(quiet.unwrap_or(self.started)), if quiet.is_some() => {
-                    if quiet.is_some_and(|at| at > Instant::now()) {
-                        continue;
-                    }
-                    break;
-                }
             };
             if sent.is_err() {
                 return Left::Gone;
@@ -590,8 +597,8 @@ mod tests {
     use super::*;
 
     fn job(keep: usize) -> Arc<Job> {
-        let stop = CancellationToken::new();
-        Job::new("test".into(), Exec::default(), Os::Posix, keep, stop)
+        let closing = CancellationToken::new();
+        Job::new("test".into(), Exec::default(), Os::Posix, keep, &closing)
     }
 
     /// All a client receives, and the end.
