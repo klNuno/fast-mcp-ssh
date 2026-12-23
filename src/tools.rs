@@ -356,7 +356,24 @@ impl Tools {
         let there = Remote::open(&self.client, loaded, target, cwd).await?;
         let side = Side::Remote(Arc::clone(&there));
         let mut errors = Vec::new();
+        let mut wanted = Vec::new();
         for (from, to) in get {
+            if !to.is_empty() {
+                wanted.push((from.clone(), to.as_str()));
+                continue;
+            }
+            match files::to_show(&there, from).await {
+                Ok((files, more)) => {
+                    wanted.extend(files.into_iter().map(|file| (file, "")));
+                    if more > 0 {
+                        reply.add(&format!("[{more} more files match {from}]"));
+                    }
+                }
+                Err(e) => errors.push(e),
+            }
+        }
+        let several = get.len() > 1 || wanted.len() > 1;
+        for (from, to) in &wanted {
             let what = if to.is_empty() {
                 from.clone()
             } else {
@@ -366,10 +383,11 @@ impl Tools {
             let mut bytes = 0;
             let done = if to.is_empty() {
                 let limit = loaded.config.defaults.truncate_bytes;
-                match files::show(&there, from, limit).await {
+                let images = reply.images.iter().map(|(data, _)| data.len() as u64).sum();
+                match files::show(&there, from, limit, images).await {
                     Ok(shown) => {
                         // A title, unless this file is the whole answer.
-                        if get.len() > 1 || !reply.text.is_empty() {
+                        if several || !reply.text.is_empty() {
                             reply.add(&format!("[{from}]"));
                         }
                         match shown {
@@ -540,6 +558,7 @@ pub fn describe(job: &proto::JobInfo) -> String {
     let took = duration(Duration::from_millis(job.end.ms));
     let state = match &job.end.exit {
         None => format!("running for {took}"),
+        Some(Exit::Code(_)) if job.end.stopped => format!("stopped after {took}"),
         Some(Exit::Code(code)) => format!("exit {code} after {took}"),
         Some(Exit::Signal(name)) => format!("killed by SIG{name} after {took}"),
         Some(_) => format!("lost after {took}"),
@@ -798,6 +817,7 @@ mod tests {
             end: proto::End {
                 exit: None,
                 running: true,
+                stopped: false,
                 pending: String::new(),
                 binary: false,
                 total: 0,
@@ -813,6 +833,11 @@ mod tests {
         assert_eq!(
             describe(&job),
             "k3f9 on bob@web, exit 2 after 2 min 3 s: make"
+        );
+        job.end.stopped = true;
+        assert_eq!(
+            describe(&job),
+            "k3f9 on bob@web, stopped after 2 min 3 s: make"
         );
     }
 }

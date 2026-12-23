@@ -250,6 +250,9 @@ impl Seen {
                     duration(took)
                 ));
             }
+            Some(Exit::Code(code)) if self.end.stopped => {
+                format!("stopped{after}, exit {}", exit_code(*code))
+            }
             Some(Exit::Code(0)) if self.end.running => "exit 0".to_string(),
             Some(Exit::Code(0)) if silent => format!("exit 0{after}"),
             Some(Exit::Code(0)) if after.is_empty() => return None,
@@ -291,6 +294,7 @@ mod tests {
             job: "k3f9".into(),
             end: End {
                 running: exit.is_none(),
+                stopped: false,
                 exit,
                 pending: String::new(),
                 binary: false,
@@ -337,6 +341,9 @@ mod tests {
             "compiling\n[12%] ma\n\
              [still running after 2 min 0 s: job {\"id\":\"k3f9\"} waits for the rest]"
         );
+        let mut s = seen("", Some(Exit::Code(0)), 50);
+        s.end.stopped = true;
+        assert_eq!(s.text(), "[stopped, exit 0]");
         let mut s = seen("up\n", Some(Exit::Code(0)), 50);
         s.end.running = true;
         assert_eq!(

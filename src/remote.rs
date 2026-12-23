@@ -184,7 +184,7 @@ impl<'a> Command<'a> {
             "$ProgressPreference='SilentlyContinue';$u=New-Object Text.UTF8Encoding $false;\
              [Console]::OutputEncoding=$u;$OutputEncoding=$u;\
              Set-Item function:script ([scriptblock]::Create([Text.Encoding]::UTF8.GetString(\
-             [Convert]::FromBase64String('{}'))));script\n",
+             [Convert]::FromBase64String('{}'))));iex 'script'\n",
             BASE64.encode(script)
         )
         .into_bytes()

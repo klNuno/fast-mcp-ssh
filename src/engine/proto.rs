@@ -118,6 +118,9 @@ pub struct End {
     pub exit: Option<Exit>,
     /// Something still runs: the command, or a process it left behind.
     pub running: bool,
+    /// It ended because it was asked to. Its exit code may not show it: a
+    /// program that is stopped on Windows ends with 0.
+    pub stopped: bool,
     /// The last line, when it is not finished.
     pub pending: String,
     pub binary: bool,
@@ -313,6 +316,7 @@ mod tests {
         let end = End {
             exit: Some(Exit::Code(3)),
             running: false,
+            stopped: false,
             pending: "é".into(),
             binary: false,
             total: 7,

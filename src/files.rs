@@ -33,6 +33,8 @@ const AT_ONCE: usize = 12;
 const MAX_FILES: usize = 50_000;
 /// An image larger than this does not fit in an answer once encoded.
 const MAX_IMAGE: u64 = 3_750_000;
+/// Neither do several that are larger than this together.
+const MAX_IMAGES: u64 = 4 * MAX_IMAGE;
 
 /// Where one side of a copy lives.
 #[derive(Clone)]
@@ -752,23 +754,12 @@ async fn copy_matching(
     dest: &str,
     status: &Status,
 ) -> Result<Copied> {
-    let mut names: Vec<_> = from
-        .list(folder)
-        .await?
-        .into_iter()
-        .map(|(name, _)| name)
-        .filter(|name| matches(pattern, name))
-        .collect();
-    names.sort();
-    if names.is_empty() {
-        return Err(not_found(from, &join(folder, pattern)).await);
-    }
     let mut all = Copied {
         is_folder: true,
         place: to.shown(dest),
         ..Copied::default()
     };
-    for name in names {
+    for (name, _) in matching(from, folder, pattern).await? {
         let source = join(folder, &name);
         let one = Box::pin(copy(from, &source, to, &format!("{dest}/"), status)).await;
         match one {
@@ -783,6 +774,18 @@ async fn copy_matching(
         }
     }
     Ok(all)
+}
+
+/// What a pattern names in a folder, at least one entry.
+async fn matching(side: &Side, folder: &str, pattern: &str) -> Result<Vec<(String, Meta)>> {
+    let folder = if folder.is_empty() { "/" } else { folder };
+    let mut found = side.list(folder).await?;
+    found.retain(|(name, _)| matches(pattern, name));
+    if found.is_empty() {
+        return Err(not_found(side, &join(folder, pattern)).await);
+    }
+    found.sort_by(|(a, _), (b, _)| a.cmp(b));
+    Ok(found)
 }
 
 /// `*` and `?`, as in a shell: a name that starts with a dot has to be asked
@@ -806,7 +809,7 @@ fn matches(pattern: &str, name: &str) -> bool {
 
 /// Says what is there instead: it spares the caller a look around.
 async fn not_found(side: &Side, path: &str) -> Error {
-    const SHOWN: usize = 30;
+    const SHOWN: usize = 20;
     let mut folder = split(path).0;
     let entries = loop {
         match side
@@ -825,7 +828,9 @@ async fn not_found(side: &Side, path: &str) -> Error {
             _ => name,
         })
         .collect();
-    names.sort();
+    let wanted = path[folder.len()..].trim_start_matches('/');
+    let wanted = wanted.split('/').next().unwrap_or("");
+    closest_first(&mut names, wanted);
     let more = names.len().saturating_sub(SHOWN);
     names.truncate(SHOWN);
     let mut text = format!("{}: no such file or folder", side.shown(path));
@@ -841,6 +846,15 @@ async fn not_found(side: &Side, path: &str) -> Error {
         }
     }
     Error::failed(text)
+}
+
+/// Names that start like the one that was meant, then the others.
+fn closest_first(names: &mut [String], wanted: &str) {
+    let shared = |name: &str| {
+        let pairs = name.chars().zip(wanted.chars());
+        pairs.take_while(|(a, b)| a.eq_ignore_ascii_case(b)).count()
+    };
+    names.sort_by(|a, b| shared(b).cmp(&shared(a)).then_with(|| a.cmp(b)));
 }
 
 async fn copy_folder(
@@ -1024,9 +1038,29 @@ fn partial_name(path: &str) -> String {
     format!("{folder}.{name}.{:08x}.partial", u32::from_le_bytes(random))
 }
 
+/// The files to show for a path, which can be a pattern, and how many more it
+/// names.
+pub async fn to_show(remote: &Arc<Remote>, path: &str) -> Result<(Vec<String>, usize)> {
+    const SHOWN: usize = 10;
+    let side = Side::Remote(Arc::clone(remote));
+    let whole = side.absolute(path)?;
+    let (folder, name) = split(&whole);
+    if !name.contains(['*', '?']) || matches!(side.stat(&whole).await, Ok(Some(_))) {
+        return Ok((vec![path.to_string()], 0));
+    }
+    let mut found = matching(&side, folder, name).await?;
+    if found.iter().any(|(_, meta)| meta.kind != Kind::Folder) {
+        found.retain(|(_, meta)| meta.kind != Kind::Folder);
+    }
+    let more = found.len().saturating_sub(SHOWN);
+    found.truncate(SHOWN);
+    let files = found.iter().map(|(name, _)| join(folder, name)).collect();
+    Ok((files, more))
+}
+
 /// Brings a remote file into the answer: a text, cut in its middle when it is
-/// long, or an image.
-pub async fn show(remote: &Arc<Remote>, path: &str, limit: usize) -> Result<Shown> {
+/// long, or an image. `images` is the size of those that are there already.
+pub async fn show(remote: &Arc<Remote>, path: &str, limit: usize, images: u64) -> Result<Shown> {
     let side = Side::Remote(Arc::clone(remote));
     let path = side.absolute(path)?;
     let Some(meta) = side.stat(&path).await? else {
@@ -1045,7 +1079,7 @@ pub async fn show(remote: &Arc<Remote>, path: &str, limit: usize) -> Result<Show
     // Files of /proc and /sys announce no size: reading tells.
     while buf.len() < 16 && reader.read(&mut buf).await.map_err(failed)? > 0 {}
     if let Some(mime) = image(&buf) {
-        if meta.size > MAX_IMAGE {
+        if meta.size > MAX_IMAGE.min(MAX_IMAGES - images) {
             return Err(Error::usage(format!(
                 "{shown}: this image is too big to be shown ({}), copy it to a local path",
                 size(meta.size)
@@ -1214,7 +1248,7 @@ mod tests {
         let e = run(&format!("{d}/raport.txt"), &format!("{d}/x"))
             .await
             .unwrap_err();
-        assert!(e.text.ends_with("has: old/, report.txt"), "{e}");
+        assert!(e.text.ends_with("has: report.txt, old/"), "{e}");
     }
 
     #[cfg(unix)]

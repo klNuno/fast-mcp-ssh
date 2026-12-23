@@ -56,10 +56,11 @@ enum Command {
     /// rsync -e "fast-mcp-ssh exec" ...
     #[command(verbatim_doc_comment)]
     Exec(ExecArgs),
-    /// Copy a file or a folder; a remote one is written HOST:PATH
+    /// Copy files or folders; a remote one is written HOST:PATH. When there
+    /// are several, TO is the folder they go to
     Copy {
-        #[arg(value_name = "FROM")]
-        from: String,
+        #[arg(value_name = "FROM", required = true)]
+        from: Vec<String>,
         #[arg(value_name = "TO")]
         to: String,
     },
@@ -189,7 +190,15 @@ async fn run(cli: Cli) -> Result<i32> {
     let client = Arc::new(Client::new(Arc::clone(&config)));
     let done = match command {
         Command::Exec(args) => run_exec(&client, args).await,
-        Command::Copy { from, to } => copy(&client, &from, &to).await,
+        Command::Copy { from, mut to } => {
+            if from.len() > 1 && !to.ends_with(['/', '\\']) {
+                to.push('/');
+            }
+            for from in &from {
+                copy(&client, from, &to).await?;
+            }
+            Ok(0)
+        }
         Command::Job { id, timeout, kill } => job(&client, id, timeout, kill).await,
         Command::Hosts => hosts(&client).await,
         Command::Forward { host, to, port } => {
@@ -373,7 +382,7 @@ fn code_of(end: &End) -> Result<i32> {
     }
 }
 
-async fn copy(client: &Client, from: &str, to: &str) -> Result<i32> {
+async fn copy(client: &Client, from: &str, to: &str) -> Result<()> {
     let find = |path: &str| match files::split_host(path) {
         Some((host, _)) => client.config.find(Some(host)).map(Some),
         None => Ok(None),
@@ -411,7 +420,7 @@ async fn copy(client: &Client, from: &str, to: &str) -> Result<i32> {
         ..Record::default()
     });
     say(&done?.line(if tool == "put" { "sent" } else { "got" }));
-    Ok(0)
+    Ok(())
 }
 
 async fn job(client: &Client, id: Option<String>, limit: Option<f64>, kill: bool) -> Result<i32> {
@@ -440,7 +449,7 @@ async fn job(client: &Client, id: Option<String>, limit: Option<f64>, kill: bool
 async fn hosts(client: &Client) -> Result<i32> {
     let loaded = client.config.current()?;
     let windows = KnownHosts::default().windows();
-    let live = match hub::connect().await {
+    let live = match client.service().await {
         Some(_) => client.ask(&Request::Status).await?.0,
         None => Default::default(),
     };
@@ -487,11 +496,27 @@ mod tests {
     }
 
     #[test]
+    fn copy_takes_several_sources() {
+        let parse = |args: &[&str]| {
+            let args = ["fast-mcp-ssh", "copy"].iter().chain(args);
+            match Cli::try_parse_from(args).ok()?.command {
+                Some(Command::Copy { from, to }) => Some((from.join(" "), to)),
+                _ => None,
+            }
+        };
+        assert_eq!(parse(&["a", "web:b"]), Some(("a".into(), "web:b".into())));
+        let several = parse(&["a", "b", "web:c"]);
+        assert_eq!(several, Some(("a b".into(), "web:c".into())));
+        assert_eq!(parse(&["a"]), None);
+    }
+
+    #[test]
     fn exit_codes_are_those_of_a_shell() {
         let code = |exit| {
             code_of(&End {
                 exit: Some(exit),
                 running: false,
+                stopped: false,
                 pending: String::new(),
                 binary: false,
                 total: 0,

@@ -1,15 +1,17 @@
 //! The SSH connections, shared by everything that goes to the same host.
 //!
-//! A login costs a hundred milliseconds and a process on the host, a channel
-//! on an open connection costs a round trip. So one connection carries all it
-//! can, and others open only when a burst has filled it.
+//! A login costs a hundred milliseconds and a process on the host. So one
+//! connection carries all it can, and others open only when a burst has filled
+//! it. A channel on an open connection costs a round trip: each call opens the
+//! one of the next call, which then starts at once.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
+use futures_util::FutureExt;
 use futures_util::future::BoxFuture;
 use russh::client::Msg;
 use russh::{Channel, Disconnect};
@@ -26,6 +28,10 @@ use crate::remote::{self, Os};
 /// A connection that does not open a channel within this is dead: the machine
 /// slept, or the network changed.
 const OPEN_TIMEOUT: Duration = Duration::from_secs(5);
+/// A command goes out on a channel opened ahead only if the host answered this
+/// recently. Otherwise a new channel is asked for: that can fail without harm,
+/// where a command lost on a dead connection may have run.
+const TRUSTED: Duration = Duration::from_secs(30);
 /// How long a call waits for a place when every connection is full.
 const PLACE_TIMEOUT: Duration = Duration::from_secs(30);
 /// Connections opened for a burst close after this long without work.
@@ -63,6 +69,13 @@ struct Slot {
     used: usize,
     room: usize,
     idle_since: Instant,
+    /// The channel of the next command.
+    ahead: Option<Channel<Msg>>,
+    /// It is being opened.
+    asked_ahead: bool,
+    /// When the host last answered, by the clock that goes on while this
+    /// machine sleeps.
+    heard: SystemTime,
 }
 
 /// One logged in connection. It closes when the pool and the last channel
@@ -142,6 +155,12 @@ impl Pool {
         let mut last = None;
         for _ in 0..4 {
             let lease = self.lease(host).await?;
+            if matches!(what, Open::Session)
+                && let Some(channel) = lease.take_ahead(false).await
+            {
+                lease.open_ahead();
+                return Ok((channel, lease));
+            }
             let handle = lease.handle();
             let opened = tokio::time::timeout(OPEN_TIMEOUT, async {
                 match what {
@@ -155,13 +174,22 @@ impl Pool {
             })
             .await;
             match (opened, &what) {
-                (Ok(Ok(channel)), _) => return Ok((channel, lease)),
+                (Ok(Ok(channel)), _) => {
+                    lease.heard();
+                    if matches!(what, Open::Session) {
+                        lease.open_ahead();
+                    }
+                    return Ok((channel, lease));
+                }
                 (Ok(Err(russh::Error::ChannelOpenFailure(why))), Open::Tcp(addr, port)) => {
                     return Err(Error::failed(format!(
                         "{host} cannot reach {addr}:{port} ({why:?})"
                     )));
                 }
                 (Ok(Err(russh::Error::ChannelOpenFailure(_))), Open::Session) => {
+                    if let Some(channel) = lease.take_ahead(true).await {
+                        return Ok((channel, lease));
+                    }
                     if !lease.is_full() {
                         return Err(Error::connect(format!("{host} refuses to open a session")));
                     }
@@ -215,7 +243,7 @@ impl Pool {
                 }
                 gone.extend(links.slots.extract_if(.., |s| s.link.handle().is_closed()));
                 // The first that has room, so that the others can empty.
-                if let Some(slot) = links.slots.iter_mut().find(|s| s.used < s.room) {
+                if let Some(slot) = links.slots.iter_mut().find(|s| s.has_room()) {
                     slot.used += 1;
                     return Ok(Lease {
                         pool: Arc::clone(self),
@@ -287,6 +315,9 @@ impl Pool {
                         used: 0,
                         room,
                         idle_since: Instant::now(),
+                        ahead: None,
+                        asked_ahead: false,
+                        heard: SystemTime::now(),
                     });
                 }
                 Err(e) if links.slots.is_empty() => links.failure = Some((links.attempts, e)),
@@ -380,6 +411,13 @@ impl Links {
     }
 }
 
+impl Slot {
+    /// The channel opened ahead is always one more that the host accepts.
+    fn has_room(&self) -> bool {
+        self.ahead.is_some() || self.used < self.room
+    }
+}
+
 /// A call in the queue, for as long as it waits, cancelled or not.
 struct Waiting<'a> {
     pool: &'a Pool,
@@ -461,14 +499,82 @@ impl Lease {
         self.link.handle()
     }
 
+    /// The host answered on this connection.
+    fn heard(&self) {
+        if let Some(links) = self.pool.lock().get_mut(&self.host)
+            && let Some(slot) = links.slot(&self.link)
+        {
+            slot.heard = SystemTime::now();
+        }
+    }
+
+    /// The channel opened ahead, if there is one. `alive` when the host has
+    /// just answered.
+    async fn take_ahead(&self, alive: bool) -> Option<Channel<Msg>> {
+        let mut channel = {
+            let mut hosts = self.pool.lock();
+            let slot = hosts.get_mut(&self.host)?.slot(&self.link)?;
+            let recent = slot.heard.elapsed().is_ok_and(|t| t < TRUSTED);
+            if !(alive || recent) {
+                return None;
+            }
+            slot.ahead.take()?
+        };
+        // Nothing comes on a channel that runs nothing, except its end.
+        if channel.wait().now_or_never().is_some() {
+            let _ = channel.close().await;
+            return None;
+        }
+        Some(channel)
+    }
+
+    /// Opens the channel of the next command while this one runs.
+    fn open_ahead(&self) {
+        {
+            let mut hosts = self.pool.lock();
+            let slot = hosts.get_mut(&self.host).and_then(|l| l.slot(&self.link));
+            let Some(slot) = slot else { return };
+            if slot.ahead.is_some() || slot.asked_ahead || slot.used >= slot.room {
+                return;
+            }
+            slot.asked_ahead = true;
+        }
+        let (pool, host, link) = (
+            Arc::clone(&self.pool),
+            self.host.clone(),
+            Arc::clone(&self.link),
+        );
+        tokio::spawn(async move {
+            let asked = link.handle().channel_open_session();
+            let opened = tokio::time::timeout(OPEN_TIMEOUT, asked).await;
+            if let Some(links) = pool.lock().get_mut(&host)
+                && let Some(slot) = links.slot(&link)
+            {
+                slot.asked_ahead = false;
+                match opened {
+                    Ok(Ok(channel)) => {
+                        slot.heard = SystemTime::now();
+                        slot.ahead = Some(channel);
+                    }
+                    // Those in use are all it accepts.
+                    Ok(Err(russh::Error::ChannelOpenFailure(_))) => {
+                        slot.room = slot.used.max(1);
+                    }
+                    _ => {}
+                }
+            }
+            pool.changed.notify_waiters();
+        });
+    }
+
     /// The host refused one more session here: takes note of how many it
     /// accepts. False when this was the only one, and so not a matter of
     /// number.
     fn is_full(&self) -> bool {
         let mut hosts = self.pool.lock();
         match hosts.get_mut(&self.host).and_then(|l| l.slot(&self.link)) {
-            Some(slot) if slot.used > 1 => {
-                slot.room = slot.used - 1;
+            Some(slot) if slot.used > 1 || slot.asked_ahead => {
+                slot.room = (slot.used - 1).max(1);
                 true
             }
             Some(_) => false,

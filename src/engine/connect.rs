@@ -80,13 +80,21 @@ impl Handler {
         };
         match found {
             Pin::Match => Ok(()),
-            Pin::Changed { expected } => Err(Error::connect(format!(
-                "the host key of '{}' changed: expected {expected}, got {actual}. \
-                 This is what an attack looks like. If the host was reinstalled, the user \
-                 checks the new key, then removes [host.\"{addr}:{port}\"] from \
-                 ~/.fast-mcp-ssh/known_hosts.toml",
-                self.name
-            ))),
+            Pin::Changed { expected } => {
+                let fix = if self.host.known_host_fingerprint.is_some() {
+                    "corrects its known_host_fingerprint in hosts.toml".to_string()
+                } else {
+                    format!(
+                        "removes [host.\"{addr}:{port}\"] from ~/.fast-mcp-ssh/known_hosts.toml"
+                    )
+                };
+                Err(Error::connect(format!(
+                    "the host key of '{}' changed: expected {expected}, got {actual}. \
+                     This is what an attack looks like. If the host was reinstalled, the user \
+                     checks the new key, then {fix}",
+                    self.name
+                )))
+            }
             Pin::Unknown => Err(Error::connect(format!(
                 "'{}' has no pinned host key and strict_host_key_checking is \"strict\". The user \
                  checks {actual} on the host, then sets it as known_host_fingerprint in hosts.toml",

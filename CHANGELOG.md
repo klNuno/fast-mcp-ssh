@@ -1,5 +1,58 @@
 # Changelog
 
+## Unreleased
+
+A rewrite, around what agents were seen doing over 45,000 calls. `hosts.toml`
+works as it is. The tools do not: the README has a table of what replaces what.
+
+### Added
+
+- `exec` copies files with the command. `put` sends them before it runs and
+  `get` brings them back once it has ended, even badly. Both take files,
+  folders, `dir/*.log` and a second host (`other:/path`), and send only what
+  changed. An image comes back as an image.
+- `exec` takes `cwd`, `stdin` and `shell` (`python3`, `powershell`, `psql app`,
+  `docker exec -i web sh`), and `user@host` runs as another user. The text of
+  the command reaches the host untouched, so nothing in it needs escaping.
+- `job` waits for a command that outlasted its call, and returns what it
+  printed since the last look. Cut output is read there too.
+- The same for scripts: `fast-mcp-ssh exec`, `copy`, `job`, `hosts` and
+  `forward`, with the stdin, stdout, stderr and exit code that ssh would give.
+  git and rsync accept it as their ssh.
+- `fast-mcp-ssh hub`, an optional service for Linux and macOS that shares its
+  connections and jobs between all the sessions and scripts of a user.
+- `password` and `password_command` in `hosts.toml`.
+- Clients that follow progress hear of a long call, which keeps it alive there.
+
+### Changed
+
+- Three tools instead of 26, `exec`, `job` and `forward`. Their descriptions
+  name the configured hosts, so no call is spent on finding them.
+- An answer is what the command printed, as text. A last line in brackets
+  gives the exit code, the duration or the way to the rest, only when there is
+  something to say. The `output` setting has no effect any more.
+- A command that outlasts its `timeout` is not killed, it goes on as a job.
+- `hosts.toml` is read again when it changes. A file that no longer loads
+  leaves the previous one in use.
+- `truncate_bytes` defaults to 16 KB and `max_connections_per_host` to 8.
+- A login goes on when the call that asked for it is given up, and a host that
+  is down fails all the calls that wait for it at once.
+
+### Fixed
+
+- A call that its client gives up stops the command and all it started. This
+  includes root logins before OpenSSH 9.8, where sshd ignores signals.
+- A process left in the background no longer holds the call until its timeout.
+- The program ends as soon as its client leaves. It could take several seconds.
+- Output of Windows programs in UTF-16 or in the console code page is read as
+  such, and PowerShell errors are text, not CLIXML.
+
+### Removed
+
+- The persistent shells (`sh`), `shot`, `tail`, `svc`, `sys`, `facts` and the
+  small file tools, which `exec` replaces.
+- Passwords as an argument of a call: they ended up in transcripts.
+
 ## 0.5.2 - 2026-12-17
 
 ### Added

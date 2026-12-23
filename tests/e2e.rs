@@ -506,6 +506,17 @@ fn files_travel_with_the_command() {
         "{said}"
     );
     assert!(said.ends_with("[the command did not run]"), "{said}");
+    // Several files can be shown by one name.
+    std::fs::write(host.path("srv/other.png"), b"\x89PNG\r\n\x1a\nmore").unwrap();
+    let shown = mcp.call(
+        "exec",
+        json!({ "host": "box", "cwd": host.text(""), "get": { "srv/*.png": "" } }),
+    );
+    let titles = [host.text("srv/dot.png"), host.text("srv/other.png")];
+    assert_eq!(text(&shown), format!("[{}]\n[{}]", titles[0], titles[1]));
+    assert_eq!(shown["content"][1]["data"], "iVBORw0KGgpyZXN0");
+    assert_eq!(shown["content"][2]["data"], "iVBORw0KGgptb3Jl");
+
     let said = mcp.ok(
         "exec",
         json!({ "host": "box", "cmd": "echo ran", "get": { "/nowhere": "" } }),
@@ -844,6 +855,10 @@ fn scripts_get_what_ssh_would_give() {
     let done = host.cli(&["copy", "a", &to], b"");
     let said = String::from_utf8(done.stdout).unwrap();
     assert_eq!(said, format!("[sent 3 B to {}]\n", host.text("there/a")));
+    std::fs::write(host.path("work/b"), "two").unwrap();
+    let to = format!("box:{}", host.text("several"));
+    assert!(host.cli(&["copy", "a", "b", &to], b"").status.success());
+    assert_eq!(std::fs::read(host.path("several/b")).unwrap(), b"two");
 
     // git and rsync take the program for ssh.
     let git = |args: &[&str]| {
@@ -922,6 +937,15 @@ fn sessions_share_the_service() {
     let shown = String::from_utf8(host.cli(&["hosts"], b"").stdout).unwrap();
     assert!(shown.contains("1 open"), "{shown}");
     assert_eq!(host.logins(), 1);
+
+    // Another config has its own hosts and keys: it stays out of the service.
+    let other = host.text("other.toml");
+    std::fs::copy(host.path("home/hosts.toml"), &other).unwrap();
+    let done = host.cli(&["--config", &other, "exec", "box", "echo apart"], b"");
+    assert_eq!(done.stdout, b"apart\n");
+    assert_eq!(host.logins(), 2);
+    let done = host.cli(&["--config", &other, "hub"], b"");
+    assert!(!done.status.success());
 
     // Its end is clean, and sessions go on without it.
     let pid = hub.id().to_string();

@@ -16,14 +16,15 @@ use crate::error::{Error, Result};
 struct Stored {
     #[serde(default)]
     host: BTreeMap<String, Entry>,
+    /// Software each server announced, for instance `OpenSSH_for_Windows_9.5`.
+    /// Apart from the pins: a host whose key is in `hosts.toml` has none here.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    server: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct Entry {
     fingerprint: String,
-    /// Software the server announced, for instance `OpenSSH_for_Windows_9.5`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    server: Option<String>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -64,7 +65,6 @@ impl KnownHosts {
                     endpoint(addr, port),
                     Entry {
                         fingerprint: fingerprint.to_string(),
-                        server: None,
                     },
                 );
                 return (Pin::Match, true);
@@ -73,22 +73,16 @@ impl KnownHosts {
         })
     }
 
-    /// Remembers what software a pinned host runs.
+    /// Remembers what software a host runs.
     pub fn note_server(&self, addr: &str, port: u16, server: &str) -> Result<()> {
-        if self.server(addr, port).as_deref() == Some(server) {
+        let at = endpoint(addr, port);
+        if self.read()?.server.get(&at).is_some_and(|s| s == server) {
             return Ok(());
         }
         self.update(|stored| {
-            let Some(entry) = stored.host.get_mut(&endpoint(addr, port)) else {
-                return ((), false);
-            };
-            entry.server = Some(server.to_string());
+            stored.server.insert(at, server.to_string());
             ((), true)
         })
-    }
-
-    pub fn server(&self, addr: &str, port: u16) -> Option<String> {
-        self.read().ok()?.host.remove(&endpoint(addr, port))?.server
     }
 
     /// Addresses known to run Windows, as `addr:port`.
@@ -97,10 +91,10 @@ impl KnownHosts {
             return Vec::new();
         };
         stored
-            .host
+            .server
             .into_iter()
-            .filter(|(_, e)| e.server.as_deref().is_some_and(is_windows))
-            .map(|(name, _)| name)
+            .filter(|(_, server)| is_windows(server))
+            .map(|(at, _)| at)
             .collect()
     }
 
@@ -241,15 +235,41 @@ mod tests {
     }
 
     #[test]
-    fn the_server_software_is_kept_with_the_pin() {
+    fn the_server_software_is_kept_without_making_a_pin() {
         let dir = tempfile::tempdir().unwrap();
         let pins = store(&dir);
-        pins.note_server("a", 22, "OpenSSH_9").unwrap();
-        assert_eq!(pins.server("a", 22), None, "nothing pinned, nothing noted");
-        pins.pin("a", "a", 22, "k").unwrap();
-        pins.note_server("a", 22, "OpenSSH_for_Windows_9.5")
+        pins.pin("web", "web", 22, "k").unwrap();
+        for (addr, server) in [
+            ("web", "OpenSSH_9.9"),
+            ("pc", "OpenSSH_8.1"),
+            ("pc", "OpenSSH_for_Windows_9.5"),
+        ] {
+            pins.note_server(addr, 22, server).unwrap();
+        }
+        assert_eq!(pins.windows(), ["pc:22"]);
+        assert_eq!(pins.check("web", "web", 22, "k").unwrap(), Pin::Match);
+        assert_eq!(pins.check("pc", "pc", 22, "k").unwrap(), Pin::Unknown);
+    }
+
+    /// 0.5 reads this file too, and refuses a host without a fingerprint.
+    #[test]
+    fn an_older_version_still_reads_the_file() {
+        #[derive(Deserialize)]
+        struct Old {
+            #[serde(default)]
+            host: BTreeMap<String, OldEntry>,
+        }
+        #[derive(Deserialize)]
+        struct OldEntry {
+            fingerprint: String,
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let pins = store(&dir);
+        pins.pin("web", "web", 22, "k").unwrap();
+        pins.note_server("pc", 22, "OpenSSH_for_Windows_9.5")
             .unwrap();
-        assert_eq!(pins.windows(), ["a:22"]);
-        assert_eq!(pins.check("a", "a", 22, "k").unwrap(), Pin::Match);
+        let old: Old = toml::from_str(&std::fs::read_to_string(&pins.path).unwrap()).unwrap();
+        assert_eq!(old.host.len(), 1);
+        assert_eq!(old.host["web:22"].fingerprint, "k");
     }
 }

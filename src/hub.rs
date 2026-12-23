@@ -3,7 +3,12 @@
 //!
 //! It is optional. Nothing changes for a caller when it is absent, except
 //! that its connections are its own.
+//!
+//! It serves the `hosts.toml` of the user and no other. A session started with
+//! `--config` may have been given fewer hosts or weaker keys on purpose, and
+//! through the service it would get those of the user.
 
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::client::Stream;
@@ -11,37 +16,46 @@ use crate::config::ConfigFile;
 use crate::error::Result;
 
 #[cfg(unix)]
-pub use unix::{connect, serve};
+pub use unix::{connect, serve, socket};
 
 #[cfg(unix)]
 mod unix {
     use std::os::unix::fs::PermissionsExt;
-    use std::path::PathBuf;
     use std::time::Duration;
 
     use tokio::net::{UnixListener, UnixStream};
     use tokio::signal::unix::{SignalKind, signal};
 
-    use super::{Arc, ConfigFile, Result, Stream};
-    use crate::config::config_dir;
+    use super::{Arc, ConfigFile, Path, PathBuf, Result, Stream};
+    use crate::config::{config_dir, default_config_path};
     use crate::engine::{Engine, proto};
     use crate::error::Error;
 
-    /// The version of the protocol is in the name: during an update, old
-    /// clients and the new service do not see each other.
-    fn socket() -> PathBuf {
-        config_dir().join(format!("hub.v{}.sock", proto::VERSION))
+    /// `None` for another `hosts.toml` than that of the user. The version of
+    /// the protocol is in the name: during an update, old clients and the new
+    /// service do not see each other.
+    pub fn socket(config: &ConfigFile) -> Option<PathBuf> {
+        let served = std::path::absolute(default_config_path()).ok()?;
+        let given = std::path::absolute(config.path()).ok()?;
+        (given == served).then(|| config_dir().join(format!("hub.v{}.sock", proto::VERSION)))
     }
 
-    pub async fn connect() -> Option<Stream> {
-        let stream = UnixStream::connect(socket()).await.ok()?;
+    pub async fn connect(socket: &Path) -> Option<Stream> {
+        let stream = UnixStream::connect(socket).await.ok()?;
         Some(Box::new(stream))
     }
 
     /// Serves until SIGTERM or Ctrl-C.
     pub async fn serve(config: Arc<ConfigFile>) -> Result<()> {
-        let path = socket();
-        if connect().await.is_some() {
+        let Some(path) = socket(&config) else {
+            config.current()?;
+            return Err(Error::usage(format!(
+                "the service only serves {}. For another hosts.toml, set FAST_MCP_SSH_HOME to its \
+                 folder, for the service and for its sessions",
+                default_config_path().display()
+            )));
+        };
+        if connect(&path).await.is_some() {
             return Err(Error::usage(format!(
                 "a service already listens on {}",
                 path.display()
@@ -77,7 +91,12 @@ mod unix {
 }
 
 #[cfg(not(unix))]
-pub async fn connect() -> Option<Stream> {
+pub fn socket(_config: &ConfigFile) -> Option<PathBuf> {
+    None
+}
+
+#[cfg(not(unix))]
+pub async fn connect(_socket: &Path) -> Option<Stream> {
     None
 }
 

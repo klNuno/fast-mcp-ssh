@@ -2,6 +2,7 @@
 //! this machine, else an engine inside this process, started when first
 //! needed.
 
+use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
@@ -18,20 +19,28 @@ const PIPE: usize = 256 * 1024;
 
 pub struct Client {
     pub config: Arc<ConfigFile>,
+    /// Where the service listens, if it serves this config.
+    socket: Option<PathBuf>,
     local: OnceLock<Arc<Engine>>,
 }
 
 impl Client {
     pub fn new(config: Arc<ConfigFile>) -> Self {
         Self {
+            socket: hub::socket(&config),
             config,
             local: OnceLock::new(),
         }
     }
 
+    /// The service, when it runs. It may come and go.
+    pub async fn service(&self) -> Option<Stream> {
+        hub::connect(self.socket.as_deref()?).await
+    }
+
     /// Sends a request. The stream carries what follows the answer.
     pub async fn ask(&self, request: &Request) -> Result<(Ready, Stream)> {
-        match hub::connect().await {
+        match self.service().await {
             Some(stream) => talk(stream, request).await,
             None => self.ask_local(request).await,
         }
@@ -63,7 +72,7 @@ impl Client {
     pub async fn jobs(&self, owner: Option<String>) -> Result<Vec<JobInfo>> {
         let request = Request::Jobs { owner };
         let mut jobs = Vec::new();
-        if let Some(stream) = hub::connect().await {
+        if let Some(stream) = self.service().await {
             jobs = talk(stream, &request).await?.0.jobs;
         }
         if self.local.get().is_some() {

@@ -15,7 +15,7 @@ use std::time::Duration;
 
 use russh::client::Msg;
 use russh::{Channel, ChannelMsg};
-use tokio::io::AsyncReadExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::mpsc;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
@@ -35,6 +35,10 @@ const MAX_HELD: usize = 32 * 1024 * 1024;
 /// A job nobody asked about for this long is forgotten, and stopped if it
 /// still runs.
 const FORGET_AFTER: Duration = Duration::from_secs(24 * 3600);
+/// Size of the reads between a client and a channel.
+const BUFFER: usize = 256 * 1024;
+/// How long an SFTP server has to end once its client has left.
+const SFTP_GRACE: Duration = Duration::from_secs(2);
 
 pub struct Engine {
     config: Arc<ConfigFile>,
@@ -74,11 +78,19 @@ impl Engine {
             }
             Request::Sftp { host, user } => {
                 let opening = self.sftp(&host, user.as_deref());
-                self.bridge(opening, stream).await
+                match announce(opening, &mut stream).await? {
+                    Some((channel, _lease)) => join_sftp(stream, channel).await,
+                    None => Ok(()),
+                }
             }
             Request::Tcp { host, addr, port } => {
                 let opening = self.pool.open(&host, Open::Tcp(&addr, port));
-                self.bridge(opening, stream).await
+                if let Some((channel, _lease)) = announce(opening, &mut stream).await? {
+                    let mut there = channel.into_stream();
+                    let (a, b) = (&mut stream, &mut there);
+                    tokio::io::copy_bidirectional_with_sizes(a, b, BUFFER, BUFFER).await?;
+                }
+                Ok(())
             }
             Request::Status => {
                 let ready = Ready {
@@ -161,7 +173,13 @@ impl Engine {
             user: request.user.as_deref(),
             shell: request.shell.as_deref(),
         };
-        let sent = command.build(os, lease.login(), lease.passes_signals())?;
+        let sent = match command.build(os, lease.login(), lease.passes_signals()) {
+            Ok(sent) => sent,
+            Err(e) => {
+                let _ = channel.close().await;
+                return Err(e);
+            }
+        };
         channel
             .exec(true, sent.line)
             .await
@@ -236,11 +254,14 @@ impl Engine {
         }
     }
 
+    /// Does not wait for the host to say that it has an SFTP server: that
+    /// would cost a round trip, and [`join_sftp`] sees when it has none.
     async fn sftp(&self, host: &str, user: Option<&str>) -> Result<(Channel<Msg>, Lease)> {
-        let (mut channel, lease) = self.pool.open(host, Open::Session).await?;
+        let (channel, lease) = self.pool.open(host, Open::Session).await?;
         let asked = match user.filter(|u| *u != lease.login()) {
             None => channel.request_subsystem(true, "sftp").await,
             Some(user) if lease.os() == Os::Windows => {
+                let _ = channel.close().await;
                 return Err(Error::usage(format!(
                     "{host} runs Windows, where files cannot be copied as '{user}': \
                      leave `{user}@` out"
@@ -253,42 +274,65 @@ impl Engine {
             }
         };
         asked.map_err(|e| Error::connect(format!("{host}: {e}")))?;
-        loop {
-            match channel.wait().await {
-                Some(ChannelMsg::Success) => return Ok((channel, lease)),
-                Some(ChannelMsg::Failure) => {
-                    return Err(Error::failed(format!("{host} has no SFTP service")));
-                }
-                Some(_) => {}
-                None => return Err(Error::connect(format!("{host} closed the connection"))),
+        Ok((channel, lease))
+    }
+}
+
+/// Waits for a channel as long as the client does, and tells it the outcome.
+async fn announce(
+    opening: impl Future<Output = Result<(Channel<Msg>, Lease)>>,
+    stream: &mut impl Io,
+) -> io::Result<Option<(Channel<Msg>, Lease)>> {
+    let opened = tokio::select! {
+        opened = opening => opened,
+        _ = stream.read_u8() => return Ok(None),
+    };
+    let (answer, opened) = match opened {
+        Ok((channel, lease)) => {
+            let ready = Ready {
+                os: lease.os(),
+                ..Default::default()
+            };
+            (Answer::Ok(ready), Some((channel, lease)))
+        }
+        Err(e) => (Answer::Err(e), None),
+    };
+    send_json(stream, &answer).await?;
+    Ok(opened)
+}
+
+/// Joins a client and the SFTP server of a host, until one of them leaves. On
+/// a host without such a server the stream ends at once.
+async fn join_sftp(stream: impl Io, channel: Channel<Msg>) -> io::Result<()> {
+    let (mut from_host, to_host) = channel.split();
+    let (from_client, mut to_client) = tokio::io::split(stream);
+    let up = async {
+        let mut from_client = BufReader::with_capacity(BUFFER, from_client);
+        let mut to_host = to_host.make_writer();
+        tokio::io::copy_buf(&mut from_client, &mut to_host).await?;
+        to_host.shutdown().await
+    };
+    let down = async {
+        while let Some(message) = from_host.wait().await {
+            match message {
+                ChannelMsg::Data { data } => to_client.write_all(&data).await?,
+                ChannelMsg::Failure | ChannelMsg::Eof | ChannelMsg::Close => break,
+                _ => {}
             }
         }
-    }
-
-    /// Joins a client and a channel, once it is open.
-    async fn bridge(
-        &self,
-        opening: impl Future<Output = Result<(Channel<Msg>, Lease)>>,
-        mut stream: impl Io,
-    ) -> io::Result<()> {
-        const BUFFER: usize = 256 * 1024;
-        let opened = tokio::select! {
-            opened = opening => opened,
-            _ = stream.read_u8() => return Ok(()),
-        };
-        let (channel, lease) = match opened {
-            Ok(opened) => opened,
-            Err(e) => return send_json(&mut stream, &Answer::Err(e)).await,
-        };
-        let ready = Ready {
-            os: lease.os(),
-            ..Default::default()
-        };
-        send_json(&mut stream, &Answer::Ok(ready)).await?;
-        let mut channel = channel.into_stream();
-        tokio::io::copy_bidirectional_with_sizes(&mut stream, &mut channel, BUFFER, BUFFER).await?;
-        Ok(())
-    }
+        to_client.shutdown().await
+    };
+    tokio::pin!(down);
+    let done = tokio::select! {
+        done = &mut down => done,
+        sent = up => {
+            // The place is free once the server has ended.
+            let _ = tokio::time::timeout(SFTP_GRACE, down).await;
+            sent
+        }
+    };
+    let _ = to_host.close().await;
+    done
 }
 
 struct Started {

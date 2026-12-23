@@ -41,6 +41,7 @@ struct State {
     cleaner: Cleaner,
     exit: Option<Exit>,
     exited_at: Instant,
+    stopped: bool,
     /// Nothing more will come: no output, no exit code.
     over: bool,
     last_output: Instant,
@@ -93,6 +94,7 @@ impl Job {
                 cleaner: Cleaner::new(os),
                 exit: None,
                 exited_at: now,
+                stopped: false,
                 over: false,
                 last_output: now,
                 last_seen: now,
@@ -144,6 +146,7 @@ impl Job {
         End {
             exit: state.exit.clone(),
             running: !state.over,
+            stopped: state.stopped,
             pending: state.cleaner.pending().to_string(),
             binary: state.cleaner.is_binary(),
             total: state.log.total(),
@@ -169,6 +172,7 @@ impl Job {
             if state.exit.is_none() {
                 state.exit = Some(exit);
                 state.exited_at = Instant::now();
+                state.stopped = self.stop.is_cancelled();
             }
         }
         self.changed.notify_waiters();
