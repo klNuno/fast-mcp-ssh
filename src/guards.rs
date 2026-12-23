@@ -8,7 +8,7 @@ use regex::{Regex, RegexSet};
 use crate::config::{
     Config, Guards, NamedPattern, config_dir, default_confirm_patterns, default_deny_patterns,
 };
-use crate::errors::{Result, SshError};
+use crate::error::{Error, Result};
 
 #[derive(Debug, Clone)]
 pub struct CompiledPattern {
@@ -30,7 +30,7 @@ pub struct PatternBank {
 impl PatternBank {
     fn new(patterns: Vec<CompiledPattern>) -> Result<Self> {
         let set = RegexSet::new(patterns.iter().map(|p| p.re.as_str()))
-            .map_err(|e| SshError::Config(format!("regex set compile failed: {e}")))?;
+            .map_err(|e| Error::usage(format!("regex set compile failed: {e}")))?;
         Ok(Self { patterns, set })
     }
 
@@ -127,40 +127,37 @@ impl CompiledGuards {
         GuardCheck::Allow
     }
 
-    /// Guard for SFTP write paths (`wr` / `up`). Refuses on read_only hosts and
+    /// Guard for the remote paths a copy writes. Refuses on read_only hosts and
     /// on a small set of sensitive paths (authorized_keys, sudoers, cron, shadow,
-    /// passwd, systemd units). Path is matched server-side as the AI sees it.
+    /// passwd, systemd units).
     pub fn check_sftp_write(&self, remote_path: &str) -> Result<()> {
         if self.read_only {
-            return Err(SshError::BlockedByGuard {
-                name: "read-only".into(),
-                pattern: "host marked read_only".into(),
-            });
+            return Err(Error::blocked("read-only", "host marked read_only"));
         }
         if sensitive_write_path_re().is_match(remote_path) {
-            return Err(SshError::BlockedByGuard {
-                name: "sensitive-path".into(),
-                pattern: "write to sensitive system path blocked".into(),
-            });
+            return Err(Error::blocked(
+                "sensitive-path",
+                "write to sensitive system path blocked",
+            ));
         }
         Ok(())
     }
 
-    /// Guard for SFTP read paths (`dn` / `ls` / `stat`). Blocks reads of
-    /// private keys, shadow files, sudoers, and cloud-credential files
-    /// regardless of `read_only`. Read-only hosts still allow safe reads.
+    /// Guard for the remote paths a copy reads. Blocks private keys, shadow
+    /// files, sudoers, and cloud-credential files regardless of `read_only`.
+    /// Read-only hosts still allow safe reads.
     pub fn check_sftp_read(&self, remote_path: &str) -> Result<()> {
         if sensitive_read_path_re().is_match(remote_path) {
-            return Err(SshError::BlockedByGuard {
-                name: "sensitive-read".into(),
-                pattern: "read of sensitive system path blocked".into(),
-            });
+            return Err(Error::blocked(
+                "sensitive-read",
+                "read of sensitive system path blocked",
+            ));
         }
         Ok(())
     }
 
     /// Refuse a local read of private keys, credential files, browser cookie
-    /// stores or `.env` files. Without it `up` is an exfiltration primitive.
+    /// stores or `.env` files. Without it `put` is an exfiltration primitive.
     /// A key is recognised by its first bytes too, since `keys/prod` matches
     /// no path pattern. `local_read_allow` exempts a path the operator wrote
     /// down in advance, except the server's own files.
@@ -170,19 +167,18 @@ impl CompiledGuards {
             return Ok(());
         }
         if local_read_path_re().is_match(&slashed(resolved)) || holds_private_key(resolved) {
-            return Err(SshError::BlockedByGuard {
-                name: "local-read".into(),
-                pattern: "read of sensitive local path blocked; only the operator can allow it, \
+            return Err(Error::blocked(
+                "local-read",
+                "read of sensitive local path blocked; only the operator can allow it, \
                           by listing this path under local_read_allow in \
-                          ~/.fast-mcp-ssh/hosts.toml"
-                    .into(),
-            });
+                          ~/.fast-mcp-ssh/hosts.toml",
+            ));
         }
         Ok(())
     }
 
     /// Refuse a local write that would land on shell startup files, SSH
-    /// material, credential stores or an autostart directory. A `dn` of
+    /// material, credential stores or an autostart directory. A `get` of
     /// attacker-chosen remote content into `~/.bashrc` is code execution on
     /// the operator's box. `local_write_allow` exempts a path the operator
     /// wrote down in advance, except the server's own files.
@@ -193,28 +189,26 @@ impl CompiledGuards {
         }
         let s = slashed(resolved);
         if local_write_path_re().is_match(&s) || is_home_dotrc(resolved) {
-            return Err(SshError::BlockedByGuard {
-                name: "local-write".into(),
-                pattern: "write to sensitive local path blocked; only the operator can allow it, \
+            return Err(Error::blocked(
+                "local-write",
+                "write to sensitive local path blocked; only the operator can allow it, \
                           by listing this path under local_write_allow in \
-                          ~/.fast-mcp-ssh/hosts.toml"
-                    .into(),
-            });
+                          ~/.fast-mcp-ssh/hosts.toml",
+            ));
         }
         Ok(())
     }
 
-    /// The server's keys reach every configured host, and a `dn` over its
-    /// config followed by `reload` would rewrite the guards. Neither
-    /// direction is ever open to a tool call.
+    /// The server's keys reach every configured host, and a `get` over its
+    /// config would rewrite the guards. Neither direction is ever open to a
+    /// tool call.
     fn check_owned(&self, resolved: &Path) -> Result<()> {
         if path_within(&self.owned, resolved) {
-            return Err(SshError::BlockedByGuard {
-                name: "local-own".into(),
-                pattern: "fast-mcp-ssh's own config, keys, host pins and audit log are out of \
-                          reach of every tool call; no allowlist entry lifts this"
-                    .into(),
-            });
+            return Err(Error::blocked(
+                "local-own",
+                "fast-mcp-ssh's own config, keys, host pins and audit log are out of \
+                          reach of every tool call; no allowlist entry lifts this",
+            ));
         }
         Ok(())
     }
@@ -273,8 +267,7 @@ fn sensitive_write_path_re() -> &'static Regex {
             (?:^|/)
             (?:
                 # authorized_keys2 is still in sshd's default AuthorizedKeysFile,
-                # and ~/.ssh/rc is executed by sshd on every login — both were
-                # reachable past the old `authorized_keys|known_hosts|id_*` list.
+                # and ~/.ssh/rc is executed by sshd on every login.
                 \.ssh/(?:authorized_keys2?|known_hosts2?|id_[a-z0-9]+|rc|config|environment)
               | sudoers
               | shadow | gshadow | passwd | group
@@ -301,9 +294,8 @@ fn sensitive_write_path_re() -> &'static Regex {
 // ---------------------------------------------------------------------------
 // Local filesystem guards.
 //
-// `dn local=<path>` writes remote-controlled bytes onto the operator's own
-// machine and `up local=<path>` ships the operator's own bytes to a remote
-// host. Both checks hang off `CompiledGuards` so `local_read_allow` /
+// `get` writes remote-controlled bytes onto the operator's own machine and
+// `put` ships the operator's own bytes to a remote host. Both checks hang off `CompiledGuards` so `local_read_allow` /
 // `local_write_allow` can name an exception, and both fall back to the
 // pattern bank when the path is not on that list. The exception is deliberately
 // config-only: nothing a tool call carries can widen it, which is what a
@@ -320,7 +312,7 @@ const MAX_LINK_HOPS: usize = 40;
 /// component is followed too, since `open` and `create` both follow it: a
 /// link named `notes` that points at the config is judged as the config. A
 /// dangling link still leads `create` to its target, hence the manual hops.
-/// The parent may not exist yet (`dn` creates it), so fall back to a lexical
+/// The parent may not exist yet (`get` creates it), so fall back to a lexical
 /// resolve rather than skipping the guard.
 pub fn resolve_local_path(raw: &str) -> PathBuf {
     let mut p = PathBuf::from(shellexpand::tilde(raw).into_owned());
@@ -359,27 +351,27 @@ fn compile_local_allow(entries: &[String], field: &str) -> Result<Vec<String>> {
     for raw in entries {
         let raw = raw.trim();
         if raw.is_empty() {
-            return Err(SshError::Config(format!("{field}: empty path")));
+            return Err(Error::usage(format!("{field}: empty path")));
         }
         if raw.contains('*') || raw.contains('?') {
-            return Err(SshError::Config(format!(
+            return Err(Error::usage(format!(
                 "{field}: globs are not supported, name the file or its directory: {raw}"
             )));
         }
         let resolved = resolve_local_path(raw);
         if resolved.parent().is_none() {
-            return Err(SshError::Config(format!(
+            return Err(Error::usage(format!(
                 "{field}: a filesystem root allows everything: {raw}"
             )));
         }
         if is_operator_home(&resolved) {
-            return Err(SshError::Config(format!(
+            return Err(Error::usage(format!(
                 "{field}: the home directory allows everything under it: {raw}"
             )));
         }
         let norm = fold_path(resolved.as_path());
         if norm.is_empty() {
-            return Err(SshError::Config(format!("{field}: empty path: {raw}")));
+            return Err(Error::usage(format!("{field}: empty path: {raw}")));
         }
         out.push(norm);
     }
@@ -409,7 +401,7 @@ fn path_within(entries: &[String], path: &Path) -> bool {
 const KEY_SNIFF_BYTES: u64 = 8 * 1024;
 
 /// A private key named like any other file (`keys/prod`, `deploy_backup`)
-/// slips past every path pattern, so `up` also reads the file's first bytes.
+/// slips past every path pattern, so `put` also reads the file's first bytes.
 /// Only a regular file is opened: a FIFO would block the runtime on `open`.
 fn holds_private_key(path: &Path) -> bool {
     use std::io::Read;
@@ -478,13 +470,13 @@ fn local_write_path_re() -> &'static Regex {
     RE.get_or_init(|| {
         Regex::new(
             r#"(?ix)
-            # Shell startup files — sourced by the next interactive shell.
+            # Shell startup files, sourced by the next interactive shell.
             (?:^|/)\.(?:bashrc|bash_profile|bash_login|bash_logout|profile
                       |zshrc|zshenv|zprofile|zlogin|zlogout|kshrc|cshrc|tcshrc)$
             |
             (?:^|/)\.config/fish/(?:config\.fish|conf\.d/.+|functions/.+)$
             |
-            # Anything under .ssh/ — keys, config (ProxyCommand), known_hosts.
+            # Anything under .ssh/: keys, config (ProxyCommand), known_hosts.
             (?:^|/)\.ssh/.+$
             |
             (?:^|/)\.(?:gitconfig|npmrc|pypirc|netrc|pgpass|curlrc|wgetrc)$
@@ -517,8 +509,8 @@ fn local_read_path_re() -> &'static Regex {
     RE.get_or_init(|| {
         Regex::new(
             r#"(?ix)
-            # Private keys. The char class excludes `.` so `id_rsa.pub` — which
-            # is meant to be copied around — stays readable.
+            # Private keys. The char class excludes `.` so `id_rsa.pub`, which
+            # is meant to be copied around, stays readable.
             (?:^|/)\.ssh/id_[a-z0-9_-]+$
             |
             \.(?:pem|key|pfx|p12)$
@@ -611,7 +603,7 @@ impl GuardCache {
                 ("local_write_allow", &c.local_write_allow),
             ] {
                 if let Some(e) = entries.iter().find(|e| path_within(&owned, Path::new(e))) {
-                    return Err(SshError::Config(format!(
+                    return Err(Error::usage(format!(
                         "{field}: {e} is one of fast-mcp-ssh's own files, which stay blocked"
                     )));
                 }
@@ -671,7 +663,7 @@ fn owned_paths(cfg: &Config) -> Arc<[String]> {
 
 fn compile_one(p: &NamedPattern) -> Result<CompiledPattern> {
     let re = Regex::new(&p.pattern)
-        .map_err(|e| SshError::Config(format!("bad regex in guard '{}': {e}", p.name)))?;
+        .map_err(|e| Error::usage(format!("bad regex in guard '{}': {e}", p.name)))?;
     Ok(CompiledPattern {
         name: p.name.clone(),
         re,
@@ -884,7 +876,7 @@ fn parse_segments(cmd: &str) -> Vec<Segment> {
                     iter.next();
                     push_segment(&mut out, &mut cur, &mut buf, &mut tokens_seen);
                 }
-                // standalone `&` (background) — treat as segment break
+                // standalone `&` (background): a segment break too
                 else {
                     push_segment(&mut out, &mut cur, &mut buf, &mut tokens_seen);
                 }
@@ -1034,7 +1026,7 @@ mod tests {
             ..Default::default()
         };
         let g = CompiledGuards::compile(&gc).unwrap();
-        // Read in first segment, write in second — still writes overall.
+        // Read in first segment, write in second: still writes overall.
         assert!(matches!(
             g.check("ls /tmp | tee out"),
             GuardCheck::Deny { .. }

@@ -1,222 +1,255 @@
-//! Lightweight known_hosts storage. Keeps fingerprints in
-//! `~/.fast-mcp-ssh/known_hosts.toml` so we never touch the user's
-//! `~/.ssh/known_hosts` (which has a different format and is owned by
-//! the regular ssh client).
+//! Host key pins, kept in `~/.fast-mcp-ssh/known_hosts.toml` so that the ssh
+//! client's own `~/.ssh/known_hosts` stays untouched.
+//!
+//! Many processes share the file: it is read at every new connection and
+//! changed under a lock, or two of them would write over each other's pins.
 
-use std::collections::HashMap;
-use std::path::PathBuf;
-use std::sync::RwLock;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
 use crate::config::config_dir;
-use crate::errors::{Result, SshError};
+use crate::error::{Error, Result};
 
 #[derive(Default, Debug, Serialize, Deserialize)]
 struct Stored {
     #[serde(default)]
-    host: HashMap<String, Entry>,
+    host: BTreeMap<String, Entry>,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct Entry {
     fingerprint: String,
+    /// Software the server announced, for instance `OpenSSH_for_Windows_9.5`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    server: Option<String>,
 }
 
-pub enum KnownHostMatch {
-    Ok,
-    Mismatch {
-        expected: String,
-    },
+#[derive(Debug, PartialEq, Eq)]
+pub enum Pin {
+    Match,
+    Changed { expected: String },
     Unknown,
-    /// The store could not be consulted. Distinct from `Unknown` on purpose:
-    /// under `tofu`, `Unknown` means "pin whatever the server just sent", so
-    /// collapsing an unreadable store into it would accept a changed key.
-    Unavailable(String),
 }
 
-pub struct KnownHostsStore {
+pub struct KnownHosts {
     path: PathBuf,
-    inner: RwLock<Stored>,
-    /// Serializes flushes so two TOFU writers can't race the
-    /// `read-snapshot → write tmp → rename` sequence and produce a
-    /// truncated file or interleaved renames. Async so it can be held
-    /// across the `spawn_blocking` file write.
-    flush_lock: tokio::sync::Mutex<()>,
 }
 
-impl KnownHostsStore {
-    pub fn open_or_create() -> Result<std::sync::Arc<Self>> {
-        let path = config_dir().join("known_hosts.toml");
-        let stored: Stored = if path.exists() {
-            let raw = std::fs::read_to_string(&path)?;
-            // Refuse to start on a corrupted file rather than silently
-            // dropping pinned fingerprints — re-pinning under TOFU on the
-            // next connect would accept any MITM.
-            toml::from_str(&raw).map_err(|e| {
-                SshError::Config(format!(
-                    "{}: parse failed ({e}). Move the file aside if you intend to reset.",
-                    path.display()
-                ))
-            })?
-        } else {
-            Stored::default()
-        };
-        Ok(std::sync::Arc::new(Self {
-            path,
-            inner: RwLock::new(stored),
-            flush_lock: tokio::sync::Mutex::new(()),
-        }))
+impl Default for KnownHosts {
+    fn default() -> Self {
+        Self::at(config_dir().join("known_hosts.toml"))
+    }
+}
+
+impl KnownHosts {
+    pub fn at(path: PathBuf) -> Self {
+        Self { path }
     }
 
-    /// Key fingerprint storage by `addr:port` (transport identity) plus a
-    /// secondary lookup by alias for back-compat with pre-0.2.0 files that
-    /// pinned by alias only.
-    fn endpoint_key(addr: &str, port: u16) -> String {
-        format!("{addr}:{port}")
+    /// Compares a key with its pin. An unreadable file is an error and never
+    /// `Unknown`: under `tofu` that would pin whatever the server just sent.
+    pub fn check(&self, host: &str, addr: &str, port: u16, fingerprint: &str) -> Result<Pin> {
+        Ok(compare(&self.read()?, host, addr, port, fingerprint))
     }
 
-    pub fn check(&self, host: &str, addr: &str, port: u16, fingerprint: &str) -> KnownHostMatch {
-        let guard = match self.inner.read() {
-            Ok(g) => g,
-            Err(_) => {
-                return KnownHostMatch::Unavailable(
-                    "known_hosts lock poisoned; refusing to re-pin a possibly changed key".into(),
+    /// Pins a key seen for the first time. Another process may have pinned the
+    /// host since `check`, so the answer is the one that holds in the end.
+    pub fn pin(&self, host: &str, addr: &str, port: u16, fingerprint: &str) -> Result<Pin> {
+        self.update(|stored| {
+            let found = compare(stored, host, addr, port, fingerprint);
+            if found == Pin::Unknown {
+                stored.host.insert(
+                    endpoint(addr, port),
+                    Entry {
+                        fingerprint: fingerprint.to_string(),
+                        server: None,
+                    },
                 );
+                return (Pin::Match, true);
             }
-        };
-        let endpoint = Self::endpoint_key(addr, port);
-        if let Some(e) = guard.host.get(&endpoint) {
-            return if e.fingerprint == fingerprint {
-                KnownHostMatch::Ok
-            } else {
-                KnownHostMatch::Mismatch {
-                    expected: e.fingerprint.clone(),
-                }
-            };
-        }
-        // Fallback to alias-keyed legacy entries.
-        if let Some(e) = guard.host.get(host) {
-            return if e.fingerprint == fingerprint {
-                KnownHostMatch::Ok
-            } else {
-                KnownHostMatch::Mismatch {
-                    expected: e.fingerprint.clone(),
-                }
-            };
-        }
-        KnownHostMatch::Unknown
-    }
-
-    pub async fn add(&self, host: &str, addr: &str, port: u16, fingerprint: &str) -> Result<()> {
-        {
-            let mut guard = self
-                .inner
-                .write()
-                .map_err(|_| SshError::Other("known_hosts lock poisoned".into()))?;
-            let endpoint = Self::endpoint_key(addr, port);
-            guard.host.insert(
-                endpoint,
-                Entry {
-                    fingerprint: fingerprint.to_string(),
-                },
-            );
-            // Drop any stale alias-keyed entry so future TOFU checks rely on
-            // the addr:port form only.
-            guard.host.remove(host);
-        }
-        self.flush().await
-    }
-
-    async fn flush(&self) -> Result<()> {
-        let _flush_guard = self.flush_lock.lock().await;
-        let serialized = {
-            let guard = self
-                .inner
-                .read()
-                .map_err(|_| SshError::Other("known_hosts lock poisoned".into()))?;
-            toml::to_string_pretty(&*guard)
-                .map_err(|e| SshError::Config(format!("serialize known_hosts: {e}")))?
-        };
-        // Offload the file write: this runs mid-handshake on a current_thread
-        // runtime, and a slow disk (or AV scanning the rename) would stall
-        // every in-flight call.
-        let path = self.path.clone();
-        tokio::task::spawn_blocking(move || -> Result<()> {
-            if let Some(parent) = path.parent() {
-                std::fs::create_dir_all(parent)?;
-            }
-            // Atomic write: tmp + rename. A crash mid-write leaves either the
-            // old file or the tmp file (which we ignore on next start), never
-            // a truncated TOML.
-            let tmp = path.with_extension("toml.tmp");
-            std::fs::write(&tmp, serialized)?;
-            std::fs::rename(&tmp, &path)?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
-            }
-            Ok(())
+            (found, false)
         })
-        .await
-        .map_err(|e| SshError::Other(format!("known_hosts flush task: {e}")))?
     }
+
+    /// Remembers what software a pinned host runs.
+    pub fn note_server(&self, addr: &str, port: u16, server: &str) -> Result<()> {
+        if self.server(addr, port).as_deref() == Some(server) {
+            return Ok(());
+        }
+        self.update(|stored| {
+            let Some(entry) = stored.host.get_mut(&endpoint(addr, port)) else {
+                return ((), false);
+            };
+            entry.server = Some(server.to_string());
+            ((), true)
+        })
+    }
+
+    pub fn server(&self, addr: &str, port: u16) -> Option<String> {
+        self.read().ok()?.host.remove(&endpoint(addr, port))?.server
+    }
+
+    /// Addresses known to run Windows, as `addr:port`.
+    pub fn windows(&self) -> Vec<String> {
+        let Ok(stored) = self.read() else {
+            return Vec::new();
+        };
+        stored
+            .host
+            .into_iter()
+            .filter(|(_, e)| e.server.as_deref().is_some_and(is_windows))
+            .map(|(name, _)| name)
+            .collect()
+    }
+
+    fn read(&self) -> Result<Stored> {
+        let raw = match std::fs::read_to_string(&self.path) {
+            Ok(raw) => raw,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Stored::default()),
+            Err(e) => return Err(self.trouble(e)),
+        };
+        toml::from_str(&raw).map_err(|e| {
+            self.trouble(format!(
+                "{e}. Move the file aside if you mean to start over"
+            ))
+        })
+    }
+
+    fn update<T>(&self, change: impl FnOnce(&mut Stored) -> (T, bool)) -> Result<T> {
+        if let Some(dir) = self.path.parent() {
+            std::fs::create_dir_all(dir).map_err(|e| self.trouble(e))?;
+        }
+        let lock = std::fs::File::create(self.path.with_extension("toml.lock"))
+            .map_err(|e| self.trouble(e))?;
+        lock.lock().map_err(|e| self.trouble(e))?;
+        let mut stored = self.read()?;
+        let (answer, changed) = change(&mut stored);
+        if changed {
+            write(&self.path, &stored).map_err(|e| self.trouble(e))?;
+        }
+        Ok(answer)
+    }
+
+    fn trouble(&self, why: impl std::fmt::Display) -> Error {
+        Error::connect(format!("host key pins {}: {why}", self.path.display()))
+    }
+}
+
+pub fn is_windows(server: &str) -> bool {
+    server.to_ascii_lowercase().contains("windows")
+}
+
+/// Pins are kept by address. Files older than 0.2.0 kept them by alias.
+fn compare(stored: &Stored, host: &str, addr: &str, port: u16, fingerprint: &str) -> Pin {
+    let entry = stored
+        .host
+        .get(&endpoint(addr, port))
+        .or_else(|| stored.host.get(host));
+    match entry {
+        Some(e) if e.fingerprint == fingerprint => Pin::Match,
+        Some(e) => Pin::Changed {
+            expected: e.fingerprint.clone(),
+        },
+        None => Pin::Unknown,
+    }
+}
+
+fn endpoint(addr: &str, port: u16) -> String {
+    format!("{addr}:{port}")
+}
+
+/// Written aside then renamed: a crash leaves the old file, never half of one.
+fn write(path: &Path, stored: &Stored) -> std::io::Result<()> {
+    let text = toml::to_string_pretty(stored).map_err(std::io::Error::other)?;
+    let aside = path.with_extension("toml.tmp");
+    std::fs::write(&aside, text)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&aside, std::fs::Permissions::from_mode(0o600))?;
+    }
+    std::fs::rename(&aside, path)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn store_with(entries: &[(&str, &str)]) -> std::sync::Arc<KnownHostsStore> {
-        let mut stored = Stored::default();
-        for (k, fp) in entries {
-            stored.host.insert(
-                (*k).to_string(),
-                Entry {
-                    fingerprint: (*fp).to_string(),
-                },
-            );
+    fn store(dir: &tempfile::TempDir) -> KnownHosts {
+        KnownHosts::at(dir.path().join("known_hosts.toml"))
+    }
+
+    #[test]
+    fn a_pinned_key_matches_and_another_one_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let pins = store(&dir);
+        assert_eq!(pins.check("a", "10.0.0.1", 22, "k1").unwrap(), Pin::Unknown);
+        assert_eq!(pins.pin("a", "10.0.0.1", 22, "k1").unwrap(), Pin::Match);
+        assert_eq!(pins.check("a", "10.0.0.1", 22, "k1").unwrap(), Pin::Match);
+        let changed = Pin::Changed {
+            expected: "k1".into(),
+        };
+        assert_eq!(pins.check("a", "10.0.0.1", 22, "k2").unwrap(), changed);
+        // Pinning is not a way around the check.
+        assert_eq!(pins.pin("a", "10.0.0.1", 22, "k2").unwrap(), changed);
+    }
+
+    #[test]
+    fn two_processes_keep_each_others_pins() {
+        let dir = tempfile::tempdir().unwrap();
+        // Each process has its own store, opened before the other one writes.
+        let threads: Vec<_> = (0..8)
+            .map(|i| {
+                let pins = store(&dir);
+                std::thread::spawn(move || {
+                    let addr = format!("10.0.0.{i}");
+                    pins.pin("x", &addr, 22, "k").unwrap();
+                })
+            })
+            .collect();
+        for t in threads {
+            t.join().unwrap();
         }
-        std::sync::Arc::new(KnownHostsStore {
-            path: PathBuf::from("known_hosts.toml"),
-            inner: RwLock::new(stored),
-            flush_lock: tokio::sync::Mutex::new(()),
-        })
+        let pins = store(&dir);
+        for i in 0..8 {
+            let addr = format!("10.0.0.{i}");
+            assert_eq!(pins.check("x", &addr, 22, "k").unwrap(), Pin::Match);
+        }
     }
 
     #[test]
-    fn endpoint_entry_beats_alias_entry() {
-        let store = store_with(&[("10.0.0.1:22", "SHA256:aaa"), ("box1", "SHA256:zzz")]);
+    fn an_old_file_keyed_by_alias_still_counts() {
+        let dir = tempfile::tempdir().unwrap();
+        let pins = store(&dir);
+        std::fs::write(&pins.path, "[host.box1]\nfingerprint = \"old\"\n").unwrap();
+        assert_eq!(pins.check("box1", "a", 22, "old").unwrap(), Pin::Match);
         assert!(matches!(
-            store.check("box1", "10.0.0.1", 22, "SHA256:aaa"),
-            KnownHostMatch::Ok
-        ));
-        assert!(matches!(
-            store.check("box1", "10.0.0.1", 22, "SHA256:bbb"),
-            KnownHostMatch::Mismatch { .. }
+            pins.check("box1", "a", 22, "new").unwrap(),
+            Pin::Changed { .. }
         ));
     }
 
     #[test]
-    fn poisoned_lock_refuses_instead_of_reporting_unknown() {
-        let store = store_with(&[("10.0.0.1:22", "SHA256:aaa")]);
-        let poisoner = std::sync::Arc::clone(&store);
-        // Silence the panic the poisoning thread is supposed to produce.
-        let prev = std::panic::take_hook();
-        std::panic::set_hook(Box::new(|_| {}));
-        let _ = std::thread::spawn(move || {
-            let _guard = poisoner.inner.write();
-            panic!("poison the lock");
-        })
-        .join();
-        std::panic::set_hook(prev);
+    fn a_broken_file_is_an_error_not_an_unknown_host() {
+        let dir = tempfile::tempdir().unwrap();
+        let pins = store(&dir);
+        std::fs::write(&pins.path, "[host").unwrap();
+        assert!(pins.check("a", "a", 22, "k").is_err());
+        assert!(pins.pin("a", "a", 22, "k").is_err());
+    }
 
-        assert!(store.inner.is_poisoned(), "lock should be poisoned");
-        // `Unknown` here would let TOFU re-pin whatever the server sent.
-        assert!(matches!(
-            store.check("box1", "10.0.0.1", 22, "SHA256:aaa"),
-            KnownHostMatch::Unavailable(_)
-        ));
+    #[test]
+    fn the_server_software_is_kept_with_the_pin() {
+        let dir = tempfile::tempdir().unwrap();
+        let pins = store(&dir);
+        pins.note_server("a", 22, "OpenSSH_9").unwrap();
+        assert_eq!(pins.server("a", 22), None, "nothing pinned, nothing noted");
+        pins.pin("a", "a", 22, "k").unwrap();
+        pins.note_server("a", 22, "OpenSSH_for_Windows_9.5")
+            .unwrap();
+        assert_eq!(pins.windows(), ["a:22"]);
+        assert_eq!(pins.check("a", "a", 22, "k").unwrap(), Pin::Match);
     }
 }

@@ -2,8 +2,8 @@
 //!
 //! Exists instead of a crate because the obvious one (`ssh2-config-rs`) drags
 //! the whole gitoxide stack (~45 `gix-*` crates) into the build to glob
-//! `Include` paths. We use exactly one feature of it — importing plain host
-//! aliases out of `~/.ssh/config` — so the dependency is replaced by this
+//! `Include` paths. We use exactly one feature of it, importing plain host
+//! aliases out of `~/.ssh/config`, so the dependency is replaced by this
 //! file.
 //!
 //! Scope is deliberately narrow: `Host` blocks, keyword/value lines,
@@ -16,7 +16,7 @@
 //! Everything here is fail-soft: a malformed line is skipped, a missing or
 //! unreadable `Include` target is skipped (which is what OpenSSH does). Only
 //! `parse_file` on the top-level path can fail, and it fails with the plain
-//! `io::Error`. Nothing in this module can panic — the release profile is
+//! `io::Error`. Nothing in this module can panic: the release profile is
 //! `panic = "abort"`, so a panic here would take the MCP server down.
 
 use std::collections::HashSet;
@@ -32,7 +32,7 @@ const MAX_INCLUDE_FILES: usize = 256;
 
 #[derive(Debug, Clone)]
 struct Pattern {
-    /// `!pattern` — a match here disqualifies the whole block.
+    /// `!pattern`: a match here disqualifies the whole block.
     negated: bool,
     glob: String,
 }
@@ -78,7 +78,7 @@ pub struct ResolvedHost {
     pub user: Option<String>,
     pub port: Option<u16>,
     /// Every `IdentityFile` seen across all matching blocks, in file order.
-    /// Not deduplicated and not path-expanded — `~` is left as written.
+    /// Not deduplicated and not path-expanded: `~` is left as written.
     pub identity_files: Vec<String>,
     pub proxy_jump: Option<String>,
 }
@@ -106,7 +106,7 @@ impl SshConfig {
     }
 
     /// Walks blocks in file order and keeps the **first** value seen for each
-    /// keyword, which is the real OpenSSH rule — a `Host *` block at the
+    /// keyword, which is the real OpenSSH rule: a `Host *` block at the
     /// bottom therefore acts as defaults. `IdentityFile` accumulates instead
     /// of being overwritten.
     pub fn query(&self, alias: &str) -> ResolvedHost {
@@ -137,7 +137,7 @@ impl SshConfig {
     }
 
     /// Every literal alias declared by a `Host` line, in file order, deduped.
-    /// Wildcard (`*`, `?`) and negated patterns are skipped — they name a
+    /// Wildcard (`*`, `?`) and negated patterns are skipped: they name a
     /// class of hosts, not a host.
     pub fn list_aliases(&self) -> Vec<String> {
         let mut out = Vec::new();

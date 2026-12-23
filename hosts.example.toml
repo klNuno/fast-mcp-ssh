@@ -1,62 +1,62 @@
 # fast-mcp-ssh sample configuration
-# Place at ~/.fast-mcp-ssh/hosts.toml (or override with --config)
+# Place at ~/.fast-mcp-ssh/hosts.toml (or override with --config). A change is
+# read by the next call, no restart. `fast-mcp-ssh check` validates it.
+#
+# Every value below is the default.
 
 [defaults]
 # Read aliases from ~/.ssh/config in addition to the explicit hosts below.
 import_ssh_config = false
 
-# toon | json | text. TOON cuts ~40% of tokens vs JSON for tabular output.
-output = "toon"
+# The host of a call that names none.
+# default_host = "box1"
 
-# Idle session timeout. Connection is closed (and reopened on next call) after this.
-session_idle_timeout = "15m"
+# How much of an output the agent is shown, its start and its end. What is cut
+# in the middle can be read with the `job` tool.
+truncate_bytes = 16384
 
-# Append-only NDJSON record of every tool call. See ~/.fast-mcp-ssh/audit.log.
-audit_log = true
-# audit_log_path = "~/.fast-mcp-ssh/audit.log"
-
-# Rotate the audit log past this size, keeping audit.log.1 … .N.
-# 0 bytes disables rotation; 0 files discards instead of archiving.
-audit_max_bytes = 16777216
-audit_keep_files = 5
-
-# Sanity caps on output bytes returned per call. Anything over this is truncated with a hint.
-truncate_bytes = 32768
-
-# Hard cap on bytes captured during exec/sh/tail before further data is dropped.
-# Prevents OOM if a command spews gigabytes. Should be >= truncate_bytes.
+# How much of it is kept for that, per command.
 max_capture_bytes = 262144
 
-# Per-host concurrent SSH channel limit (matches sshd MaxSessions, default 10).
+# Commands and copies one connection carries at once. sshd refuses more than
+# its MaxSessions (10 unless you changed it).
 max_channels_per_host = 8
 
-# SSH connections per host. sshd caps channels per connection, so a burst of
-# exec past max_channels_per_host opens a second connection instead of queueing.
-# Extra connections close after 2 idle minutes. 1 = never open one.
-max_connections_per_host = 2
+# Connections a host may get when a burst fills the first one. The extra ones
+# close after two idle minutes. 1 = never open one, calls wait instead.
+max_connections_per_host = 8
 
-# Optional: tools accept omitted `host=` and fall back to this alias.
-# default_host = "box1"
+# A connection nobody uses is closed after this, and opened again when needed.
+session_idle_timeout = "15m"
 
 connect_timeout = "15s"
 keepalive = "30s"
 
 # Server fingerprint policy.
-#  tofu   — pin on first connect, reject on later mismatch (default, recommended)
-#  strict — reject any host that has not been pinned yet
-#  off    — accept any server key (legacy 0.1.0 behavior)
-# Pinned fingerprints live at ~/.fast-mcp-ssh/known_hosts.toml.
+#  tofu    pin on first connect, refuse a key that changes later
+#  strict  refuse any host that has not been pinned yet
+#  off     accept any server key
+# Pinned fingerprints live in ~/.fast-mcp-ssh/known_hosts.toml.
 strict_host_key_checking = "tofu"
 
-# How long an approved confirm_patterns command stays approved. The exact same
-# command on the same host runs without a second prompt inside the window;
-# anything else prompts again. "0s" prompts every single time.
+# Append-only record of every call, one JSON object per line.
+audit_log = true
+# audit_log_path = "~/.fast-mcp-ssh/audit.log"
+
+# Rotate it past this size, keeping audit.log.1 to .5.
+# 0 bytes disables rotation; 0 files discards instead of archiving.
+audit_max_bytes = 16777216
+audit_keep_files = 5
+
+# How long the yes of a user to a command stays good. The exact same command on
+# the same host runs without a second question inside the window; anything else
+# asks again. "0s" asks every single time.
 confirm_ttl = "15m"
 
-# Default guard rules apply to all hosts unless a host has its own [host.<name>.guards] block.
+# Guard rules of all hosts, unless a host has its own [host.<name>.guards] block.
 [defaults.guards]
 use_default_deny = true        # rm -rf /, dd of=/dev/sd*, mkfs, fork bombs, etc.
-use_default_confirm = true     # shutdown, reboot, DROP TABLE, systemctl stop, docker rm…
+use_default_confirm = true     # shutdown, reboot, DROP TABLE, systemctl stop, docker rm, etc.
 read_only = false              # Set true to refuse heuristically write-ish commands.
 
 # Add your own deny/confirm patterns (regex). They are merged with defaults.
@@ -67,8 +67,8 @@ confirm = [
     # { name = "git-push-main", pattern = "git\\s+push.*\\bmain\\b" },
 ]
 
-# Local paths that `up` may read and `dn` / `shot` may write even though they
-# look sensitive (`.key`, `.pem`, `.env`, cookie stores, shell startup files,
+# Local paths that `put` may read and `get` may write even though they look
+# sensitive (`.key`, `.pem`, `.env`, cookie stores, shell startup files,
 # any file that opens with a private key header).
 # An entry is one file, or one directory whose whole subtree is allowed. No
 # globs, no filesystem root, not your home directory. The server's own files
@@ -104,9 +104,7 @@ user = "ops"
 port = 22
 auth = "agent"          # use ssh-agent (Windows OpenSSH agent or *nix SSH_AUTH_SOCK)
 
-# Example of a host reached through a bastion. The connection to "bastion"
-# is opened first, then a direct-tcpip channel to private-host:22 is used as
-# the transport for the SSH handshake. Chains are followed recursively.
+# A host reached through another one. Chains are fine.
 [host.private-host]
 addr = "10.10.0.42"
 user = "deploy"
@@ -118,7 +116,8 @@ proxy_jump = "bastion"
 addr = "10.0.0.50"
 user = "nas"
 port = 35
-auth = "password"       # password is supplied per-call by the AI (cached in memory only)
+auth = "password"
+password_command = "pass show nas"   # prints it; or `password = "..."` here
 
 [host.prod-db]
 addr = "db.internal"

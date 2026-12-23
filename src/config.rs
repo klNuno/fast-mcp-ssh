@@ -1,20 +1,21 @@
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
-    time::Duration,
+    sync::{Arc, Mutex, PoisonError},
+    time::{Duration, SystemTime},
 };
 
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 
-use crate::errors::{Result, SshError};
+use crate::error::{Error, Result};
+use crate::guards::GuardCache;
 
 const DEFAULT_DENY: &[(&str, &str)] = &[
     // Matches: rm -rf /, rm -rf '/', rm -rf "/", rm -rf //, rm -rf /*,
     // rm -rf -- /, rm --recursive --force /, rm -rf /etc, rm -rf /etc/, RM -rf /.
     // Won't match relative paths (./tmp, ../foo) or deeper absolute paths
     // (rm -f /tmp/x.log): only root itself and first-level root dirs are
-    // denied. The previous trailing `(\s|$|/)` alternative made ANY absolute
-    // path match — every legitimate `rm /path/to/file` was blocked.
+    // denied.
     (
         "rm-rf-root",
         r#"(?im)\brm\b(?:\s+(?:-{1,2}[a-zA-Z\-]+|--))*\s+['"]?/+\*?[a-zA-Z]*/?['"]?(\s|$)"#,
@@ -27,7 +28,7 @@ const DEFAULT_DENY: &[(&str, &str)] = &[
     ("forkbomb", r":\(\)\s*\{\s*:\s*\|\s*:\s*&\s*\}\s*;\s*:"),
     ("redirect-disk", r#">\s*['"]?/dev/(sd|nvme|hd|vd)"#),
     // chmod root: only literal `/` (filesystem root) is denied. `/etc` is allowed
-    // by design — escalate via per-host guards if you want broader coverage.
+    // by design: escalate via per-host guards if you want broader coverage.
     (
         "chmod-root",
         r#"(?im)\bchmod\b(?:\s+(?:-{1,2}[a-zA-Z\-]+|--))*\s+[0-7]{3,4}\s+['"]?/+['"]?(\s|$)"#,
@@ -49,28 +50,26 @@ const DEFAULT_CONFIRM: &[(&str, &str)] = &[
     ),
 ];
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct Config {
     #[serde(default)]
     pub defaults: Defaults,
     #[serde(default, rename = "host")]
     pub hosts: HashMap<String, Host>,
     /// The file this config was loaded from, set by `load`. The guards keep
-    /// it out of reach of `up` and `dn`, or a `dn` over it plus a `reload`
-    /// would rewrite the guards themselves.
+    /// it out of reach of `put` and `get`: a `get` over it would rewrite the
+    /// guards themselves.
     #[serde(skip)]
     pub source: Option<PathBuf>,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct Defaults {
     /// Off by default: every non-wildcard alias in `~/.ssh/config` would
     /// otherwise become a host the model can reach without it ever appearing
     /// in `hosts.toml`. Opt in when you want that inventory.
     #[serde(default)]
     pub import_ssh_config: bool,
-    #[serde(default = "default_output")]
-    pub output: OutputFmt,
     #[serde(default = "default_idle")]
     pub session_idle_timeout: HumanDuration,
     #[serde(default = "default_true")]
@@ -81,7 +80,7 @@ pub struct Defaults {
     /// and lets the file grow until the disk does.
     #[serde(default = "default_audit_max_bytes")]
     pub audit_max_bytes: u64,
-    /// How many rotated `audit.log.1 … .N` generations to keep. `0` throws the
+    /// How many rotated `audit.log.1` to `.N` generations to keep. `0` throws the
     /// old content away instead of archiving it.
     #[serde(default = "default_audit_keep_files")]
     pub audit_keep_files: usize,
@@ -95,10 +94,12 @@ pub struct Defaults {
     pub truncate_bytes: usize,
     #[serde(default = "default_max_capture")]
     pub max_capture_bytes: usize,
+    /// Channels one connection carries at once. sshd counts them per
+    /// connection (`MaxSessions`), so this is not a limit on the host.
     #[serde(default = "default_max_channels")]
     pub max_channels_per_host: usize,
     /// SSH connections one host may get at once. The first carries everything;
-    /// the others open only when a burst of `exec` has taken every one of its
+    /// the others open only when a burst has taken every one of its
     /// `max_channels_per_host` slots, and close after two idle minutes. `1`
     /// keeps a single connection and makes the burst queue instead.
     #[serde(default = "default_max_connections")]
@@ -120,7 +121,6 @@ impl Default for Defaults {
     fn default() -> Self {
         Self {
             import_ssh_config: false,
-            output: OutputFmt::Toon,
             session_idle_timeout: default_idle(),
             audit_log: true,
             audit_log_path: default_audit_path(),
@@ -140,7 +140,7 @@ impl Default for Defaults {
     }
 }
 
-#[derive(Debug, Clone, Copy, Deserialize, Serialize, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Deserialize, Default, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum StrictHostKey {
     /// Pin on first connect, reject on mismatch.
@@ -152,15 +152,7 @@ pub enum StrictHostKey {
     Off,
 }
 
-#[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "lowercase")]
-pub enum OutputFmt {
-    Toon,
-    Json,
-    Text,
-}
-
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct Host {
     pub addr: String,
     pub user: String,
@@ -176,6 +168,12 @@ pub struct Host {
     /// multiple identities.
     #[serde(default)]
     pub keys: Option<Vec<PathBuf>>,
+    /// For `auth = "password"`: the password itself, or a local command that
+    /// prints it. The command wins when both are set.
+    #[serde(default)]
+    pub password: Option<Secret>,
+    #[serde(default)]
+    pub password_command: Option<String>,
     #[serde(default)]
     pub guards: Option<Guards>,
     #[serde(default)]
@@ -207,7 +205,24 @@ impl Host {
     }
 }
 
-#[derive(Debug, Clone, Copy, Deserialize, Serialize, Default, PartialEq, Eq)]
+/// A password read from the config. Never printed, wiped when dropped.
+#[derive(Clone, PartialEq, Eq, Deserialize)]
+#[serde(transparent)]
+pub struct Secret(zeroize::Zeroizing<String>);
+
+impl Secret {
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for Secret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("[hidden]")
+    }
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, Default, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum AuthMethod {
     #[default]
@@ -216,7 +231,7 @@ pub enum AuthMethod {
     Password,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct Guards {
     #[serde(default = "default_true")]
     pub use_default_deny: bool,
@@ -228,14 +243,14 @@ pub struct Guards {
     pub confirm: Vec<NamedPattern>,
     #[serde(default)]
     pub read_only: bool,
-    /// Local paths `up` may read even though they match the sensitive-path
+    /// Local paths `put` may read even though they match the sensitive-path
     /// bank (`.key`, `.pem`, `.env`, cookie stores). An entry is an exact file
     /// or a directory whose subtree is allowed; no globs. Only the operator
     /// can write this, which is the whole point: the tool caller cannot grant
     /// itself the exception at call time.
     #[serde(default)]
     pub local_read_allow: Vec<String>,
-    /// Same, for the local paths `dn` and `shot` may write.
+    /// Same, for the local paths `get` may write.
     #[serde(default)]
     pub local_write_allow: Vec<String>,
 }
@@ -254,7 +269,7 @@ impl Default for Guards {
     }
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct NamedPattern {
     pub name: String,
     pub pattern: String,
@@ -269,12 +284,6 @@ impl<'de> Deserialize<'de> for HumanDuration {
         parse_duration(&s)
             .map(HumanDuration)
             .map_err(serde::de::Error::custom)
-    }
-}
-
-impl Serialize for HumanDuration {
-    fn serialize<S: serde::Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
-        s.serialize_str(&format!("{}s", self.0.as_secs()))
     }
 }
 
@@ -313,9 +322,6 @@ fn default_true() -> bool {
 fn default_port() -> u16 {
     22
 }
-fn default_output() -> OutputFmt {
-    OutputFmt::Toon
-}
 fn default_idle() -> HumanDuration {
     HumanDuration(Duration::from_secs(900))
 }
@@ -326,7 +332,7 @@ fn default_connect_timeout() -> HumanDuration {
     HumanDuration(Duration::from_secs(15))
 }
 fn default_truncate() -> usize {
-    32 * 1024
+    16 * 1024
 }
 fn default_max_capture() -> usize {
     256 * 1024
@@ -335,7 +341,7 @@ fn default_max_channels() -> usize {
     8
 }
 fn default_max_connections() -> usize {
-    2
+    8
 }
 fn default_confirm_ttl() -> HumanDuration {
     HumanDuration(Duration::from_secs(900))
@@ -366,14 +372,16 @@ pub fn default_config_path() -> PathBuf {
 impl Config {
     pub fn load(path: &Path) -> Result<Self> {
         if !path.exists() {
-            return Err(SshError::Config(format!(
-                "config not found at {} — see hosts.example.toml",
+            return Err(Error::usage(format!(
+                "no config at {}: copy hosts.example.toml there and list your hosts",
                 path.display()
             )));
         }
         warn_if_world_readable(path, "hosts.toml");
-        let raw = std::fs::read_to_string(path)?;
-        let mut cfg: Config = toml::from_str(&raw)?;
+        let raw = std::fs::read_to_string(path)
+            .map_err(|e| Error::usage(format!("{}: {e}", path.display())))?;
+        let mut cfg: Config = toml::from_str(&raw)
+            .map_err(|e| Error::usage(format!("{}: {}", path.display(), e.to_string().trim())))?;
         if cfg.defaults.import_ssh_config {
             cfg.merge_ssh_config();
         }
@@ -386,12 +394,10 @@ impl Config {
         Ok(cfg)
     }
 
-    /// Catches the common misconfigurations at startup so the first tool
-    /// call doesn't have to discover them. Refuses:
+    /// Catches the common misconfigurations when the file loads, so that no
+    /// call has to discover them. Refuses:
     /// * `default_host` pointing at an undeclared alias
     /// * `auth = "key"` with no `key` and no `keys[]`
-    /// * `auth = "password"` is fine — password is supplied per-call
-    /// * `auth = "agent"` is fine — no key path needed
     /// * a configured key path that is missing or is not a regular file
     /// * a `known_host_fingerprint` that is not `SHA256:<base64>`
     ///
@@ -401,21 +407,21 @@ impl Config {
         if let Some(dh) = &self.defaults.default_host
             && !self.hosts.contains_key(dh)
         {
-            return Err(SshError::Config(format!(
+            return Err(Error::usage(format!(
                 "default_host '{dh}' is not declared in [host.*]"
             )));
         }
         for (name, h) in &self.hosts {
             if matches!(h.auth, AuthMethod::Key) && h.all_keys().is_empty() {
-                return Err(SshError::Config(format!(
+                return Err(Error::usage(format!(
                     "host '{name}': auth = \"key\" but no `key` or `keys[]` set"
                 )));
             }
             if h.addr.trim().is_empty() {
-                return Err(SshError::Config(format!("host '{name}': addr is empty")));
+                return Err(Error::usage(format!("host '{name}': addr is empty")));
             }
             if h.user.trim().is_empty() {
-                return Err(SshError::Config(format!("host '{name}': user is empty")));
+                return Err(Error::usage(format!("host '{name}': user is empty")));
             }
             if matches!(h.auth, AuthMethod::Key) {
                 for k in h.all_keys() {
@@ -427,26 +433,26 @@ impl Config {
             }
             if let Some(pj) = &h.proxy_jump {
                 if !self.hosts.contains_key(pj) {
-                    return Err(SshError::Config(format!(
+                    return Err(Error::usage(format!(
                         "host '{name}': proxy_jump = '{pj}' is not declared in [host.*]"
                     )));
                 }
                 if pj == name {
-                    return Err(SshError::Config(format!(
+                    return Err(Error::usage(format!(
                         "host '{name}': proxy_jump cannot reference self"
                     )));
                 }
             }
         }
-        // Detect proxy_jump cycles (A -> B -> A) — DFS from each host
-        // following the chain. A repeat means a cycle.
+        // Detect proxy_jump cycles (A -> B -> A) by following the chain from
+        // each host. A repeat means a cycle.
         for name in self.hosts.keys() {
             let mut seen = std::collections::HashSet::new();
             let mut cur = name.as_str();
             seen.insert(cur);
             while let Some(next) = self.hosts.get(cur).and_then(|h| h.proxy_jump.as_deref()) {
                 if !seen.insert(next) {
-                    return Err(SshError::Config(format!(
+                    return Err(Error::usage(format!(
                         "host '{name}': proxy_jump cycle detected through '{next}'"
                     )));
                 }
@@ -456,10 +462,48 @@ impl Config {
         Ok(())
     }
 
-    pub fn host(&self, name: &str) -> Result<&Host> {
-        self.hosts
-            .get(name)
-            .ok_or_else(|| SshError::UnknownHost(name.to_string()))
+    /// Turns what the caller wrote into a configured host. Accepts the alias
+    /// in any case, the address, and `user@` in front of either.
+    pub fn find(&self, given: Option<&str>) -> Result<Target> {
+        let given = given.map(str::trim).filter(|g| !g.is_empty());
+        let Some(given) = given.or(self.defaults.default_host.as_deref()) else {
+            return Err(Error::usage(format!(
+                "`host` is missing. Hosts: {}",
+                self.host_names().join(", ")
+            )));
+        };
+        if let Some(host) = self.alias(given) {
+            return Ok(Target { host, user: None });
+        }
+        if let Some((user, rest)) = given.split_once('@')
+            && let Some(host) = self.alias(rest)
+        {
+            if !is_user_name(user) {
+                return Err(Error::usage(format!("'{user}' is not a user name")));
+            }
+            let login = &self.hosts[&host].user;
+            let user = (user != login).then(|| user.to_string());
+            return Ok(Target { host, user });
+        }
+        Err(Error::usage(format!(
+            "unknown host '{given}'. Hosts: {}",
+            self.host_names().join(", ")
+        )))
+    }
+
+    fn alias(&self, name: &str) -> Option<String> {
+        if self.hosts.contains_key(name) {
+            return Some(name.to_string());
+        }
+        // Only an answer that leaves no doubt: two hosts can share an address
+        // under two users.
+        let only = |matches: &dyn Fn(&str, &Host) -> bool| {
+            let mut found = self.hosts.iter().filter(|(n, h)| matches(n, h));
+            let first = found.next()?.0.clone();
+            found.next().is_none().then_some(first)
+        };
+        only(&|n, _| n.eq_ignore_ascii_case(name))
+            .or_else(|| only(&|_, h| h.addr.eq_ignore_ascii_case(name)))
     }
 
     pub fn host_names(&self) -> Vec<String> {
@@ -553,6 +597,8 @@ impl Config {
                     },
                     key,
                     keys: None,
+                    password: None,
+                    password_command: None,
                     guards: None,
                     known_host_fingerprint: None,
                     proxy_jump: None,
@@ -591,17 +637,141 @@ impl Config {
     }
 }
 
-/// Stat a configured private key so a typo surfaces as a config error at
-/// startup instead of an opaque `AuthFailed` on the first call.
+/// Where a call goes: a configured host, and the user to become there when it
+/// is not the one the config logs in with.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Target {
+    pub host: String,
+    pub user: Option<String>,
+}
+
+impl Target {
+    /// `host` or `user@host`, as a caller writes it.
+    pub fn name(&self) -> String {
+        match &self.user {
+            Some(user) => format!("{user}@{}", self.host),
+            None => self.host.clone(),
+        }
+    }
+}
+
+fn is_user_name(s: &str) -> bool {
+    !s.is_empty()
+        && !s.starts_with('-')
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'$'))
+}
+
+/// A config and the guards compiled from it: they change together.
+#[derive(Debug)]
+pub struct Loaded {
+    pub config: Config,
+    pub guards: GuardCache,
+}
+
+impl Loaded {
+    pub fn read(path: &Path) -> Result<Self> {
+        let config = Config::load(path)?;
+        let guards = GuardCache::build(&config)?;
+        Ok(Self { config, guards })
+    }
+}
+
+/// `hosts.toml`, read again when it changes on disk. A session lasts for days,
+/// and a host added meanwhile has to be there on the next call.
+pub struct ConfigFile {
+    path: PathBuf,
+    state: Mutex<FileState>,
+}
+
+#[derive(Default)]
+struct FileState {
+    seen: Option<Stamps>,
+    loaded: Option<Arc<Loaded>>,
+    /// Why the file on disk is not the config in use.
+    error: Option<Error>,
+}
+
+/// Time and size of `hosts.toml` and of `~/.ssh/config`.
+type Stamps = [Option<(SystemTime, u64)>; 2];
+
+impl ConfigFile {
+    pub fn new(path: PathBuf) -> Self {
+        Self {
+            path,
+            state: Mutex::default(),
+        }
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// The config as it is on disk now. A file that no longer loads leaves
+    /// the last good version in use, and `error` tells why.
+    pub fn current(&self) -> Result<Arc<Loaded>> {
+        let now = self.stamps();
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if state.seen.as_ref() != Some(&now) {
+            state.seen = Some(now);
+            match Loaded::read(&self.path) {
+                Ok(loaded) => {
+                    state.loaded = Some(Arc::new(loaded));
+                    state.error = None;
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "hosts.toml does not load");
+                    state.error = Some(e);
+                }
+            }
+        }
+        match (&state.loaded, &state.error) {
+            (Some(loaded), _) => Ok(Arc::clone(loaded)),
+            (None, Some(e)) => Err(e.clone()),
+            (None, None) => Err(Error::usage("hosts.toml was not read")),
+        }
+    }
+
+    /// `find` on the current config. When the file on disk is broken, the
+    /// host the caller wants may be in the part that did not load: say so.
+    pub fn find(&self, given: Option<&str>) -> Result<(Arc<Loaded>, Target)> {
+        let loaded = self.current()?;
+        match loaded.config.find(given) {
+            Ok(target) => Ok((loaded, target)),
+            Err(mut e) => {
+                let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+                if let Some(broken) = &state.error {
+                    e.text = format!(
+                        "{}\nhosts.toml changed and no longer loads: {broken}",
+                        e.text
+                    );
+                }
+                Err(e)
+            }
+        }
+    }
+
+    fn stamps(&self) -> Stamps {
+        let stamp = |p: &Path| {
+            let meta = std::fs::metadata(p).ok()?;
+            Some((meta.modified().ok()?, meta.len()))
+        };
+        let imported = dirs::home_dir().map(|h| h.join(".ssh").join("config"));
+        [stamp(&self.path), imported.as_deref().and_then(stamp)]
+    }
+}
+
+/// Stat a configured private key so a typo surfaces as a config error instead
+/// of a refused login on the first call.
 fn check_key_file(host: &str, path: &Path) -> Result<()> {
     let meta = std::fs::metadata(path).map_err(|e| {
-        SshError::Config(format!(
+        Error::usage(format!(
             "host '{host}': key '{}' is unreadable: {e}",
             path.display()
         ))
     })?;
     if !meta.is_file() {
-        return Err(SshError::Config(format!(
+        return Err(Error::usage(format!(
             "host '{host}': key '{}' is not a regular file",
             path.display()
         )));
@@ -622,15 +792,15 @@ fn check_key_file(host: &str, path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// A pasted `ssh-keygen -l` line ("256 SHA256:abc… user@host (ED25519)") or an
+/// A pasted `ssh-keygen -l` line ("256 SHA256:abc user@host (ED25519)") or an
 /// MD5 fingerprint would never match and reads like a MITM at connect time.
 /// Reject the shape here, where the message can say what was expected.
 fn check_fingerprint(host: &str, fp: &str) -> Result<()> {
-    const SHAPE: &str = "expected 'SHA256:<43 base64 chars>' — \
+    const SHAPE: &str = "expected 'SHA256:<43 base64 chars>', \
                          the bare second field of `ssh-keygen -lf <key>`, no bits, no comment";
     let Some(body) = fp.strip_prefix("SHA256:") else {
-        return Err(SshError::Config(format!(
-            "host '{host}': known_host_fingerprint '{fp}' has no SHA256: prefix — {SHAPE}"
+        return Err(Error::usage(format!(
+            "host '{host}': known_host_fingerprint '{fp}' has no SHA256: prefix: {SHAPE}"
         )));
     };
     let body = body.trim_end_matches('=');
@@ -639,8 +809,8 @@ fn check_fingerprint(host: &str, fp: &str) -> Result<()> {
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'/');
     if !ok {
-        return Err(SshError::Config(format!(
-            "host '{host}': known_host_fingerprint '{fp}' is not a base64 SHA-256 digest — {SHAPE}"
+        return Err(Error::usage(format!(
+            "host '{host}': known_host_fingerprint '{fp}' is not a base64 SHA-256 digest: {SHAPE}"
         )));
     }
     Ok(())
@@ -902,6 +1072,94 @@ mod tests {
     }
 
     #[test]
+    fn the_sample_says_the_defaults() {
+        let sample: Config = toml::from_str(include_str!("../hosts.example.toml")).unwrap();
+        assert_eq!(
+            format!("{:?}", sample.defaults),
+            format!("{:?}", Defaults::default())
+        );
+        let nas = &sample.hosts["legacy-nas"];
+        assert_eq!(nas.password_command.as_deref(), Some("pass show nas"));
+    }
+
+    fn two_hosts() -> Config {
+        let raw = r#"
+            [host.Web]
+            addr = "web.lan"
+            user = "root"
+            [host.db]
+            addr = "10.0.0.2"
+            user = "ops"
+            [host.db-admin]
+            addr = "10.0.0.2"
+            user = "root"
+        "#;
+        toml::from_str(raw).unwrap()
+    }
+
+    #[test]
+    fn a_host_is_found_as_people_write_it() {
+        let config = two_hosts();
+        let find = |given| config.find(Some(given)).map(|t| t.name());
+        for (given, found) in [
+            ("Web", "Web"),
+            (" web ", "Web"),
+            ("WEB.lan", "Web"),
+            ("bob@web", "bob@Web"),
+            // Already who the config logs in as.
+            ("root@web", "Web"),
+        ] {
+            assert_eq!(find(given).as_deref().ok(), Some(found), "{given}");
+        }
+        // Two hosts have this address: neither is a safe guess.
+        let e = find("10.0.0.2").unwrap_err();
+        assert_eq!(e.text, "unknown host '10.0.0.2'. Hosts: Web, db, db-admin");
+        assert!(find("-oProxyCommand=x@web").is_err());
+        assert!(find("a b@web").is_err());
+    }
+
+    #[test]
+    fn a_call_without_a_host_needs_a_default() {
+        let mut config = two_hosts();
+        for none in [None, Some(""), Some("  ")] {
+            let e = config.find(none).unwrap_err();
+            assert_eq!(e.text, "`host` is missing. Hosts: Web, db, db-admin");
+        }
+        config.defaults.default_host = Some("db".into());
+        assert_eq!(config.find(None).unwrap().host, "db");
+    }
+
+    #[test]
+    fn a_change_of_the_file_is_seen_by_the_next_call() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("hosts.toml");
+        let host = |name: &str| {
+            format!("[host.{name}]\naddr = \"{name}\"\nuser = \"me\"\nauth = \"agent\"\n")
+        };
+        let file = ConfigFile::new(path.clone());
+        assert!(file.find(Some("a")).unwrap_err().text.contains("no config"));
+
+        std::fs::write(&path, host("a")).unwrap();
+        assert_eq!(file.find(Some("a")).unwrap().1.host, "a");
+        let before = file.current().unwrap();
+        assert!(Arc::ptr_eq(&before, &file.current().unwrap()));
+
+        std::fs::write(&path, host("a") + &host("b2")).unwrap();
+        assert_eq!(file.find(Some("b2")).unwrap().1.host, "b2");
+
+        // A file that no longer loads takes nothing away, and is named when
+        // it may be the reason.
+        std::fs::write(&path, host("a") + "[host.c\n").unwrap();
+        assert_eq!(file.find(Some("b2")).unwrap().1.host, "b2");
+        let e = file.find(Some("c")).unwrap_err();
+        assert!(
+            e.text.starts_with("unknown host 'c'") && e.text.contains("no longer loads"),
+            "{e}"
+        );
+    }
+
+    /// `output` is from before 0.6.
+    #[test]
     fn parse_full_toml() {
         let raw = r#"
             [defaults]
@@ -915,7 +1173,6 @@ mod tests {
             auth = "agent"
         "#;
         let c: Config = toml::from_str(raw).unwrap();
-        assert_eq!(c.defaults.output, OutputFmt::Json);
         assert_eq!(c.defaults.session_idle_timeout.0, Duration::from_secs(300));
         assert_eq!(c.hosts["box1"].port, 2222);
         assert!(matches!(c.hosts["box1"].auth, AuthMethod::Agent));
