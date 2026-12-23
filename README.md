@@ -252,7 +252,8 @@ Never write to stdout outside the MCP transport: a stray `println!` corrupts
 the JSON-RPC stream and the client disconnects without an error. `tracing`
 macros go to stderr and are safe.
 
-Version history: [CHANGELOG.md](./CHANGELOG.md).
+Version history: the [releases](https://github.com/klNuno/fast-mcp-ssh/releases),
+and [CHANGELOG.md](./CHANGELOG.md) up to 0.5.2.
 
 ## License
 
