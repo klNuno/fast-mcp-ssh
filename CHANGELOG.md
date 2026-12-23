@@ -35,6 +35,7 @@ works as it is. The tools do not: the README has a table of what replaces what.
 - `hosts.toml` is read again when it changes. A file that no longer loads
   leaves the previous one in use.
 - `truncate_bytes` defaults to 16 KB and `max_connections_per_host` to 8.
+- A session takes less than half the memory it did.
 - A login goes on when the call that asked for it is given up, and a host that
   is down fails all the calls that wait for it at once.
 

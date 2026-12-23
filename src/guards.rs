@@ -10,39 +10,30 @@ use crate::config::{
 };
 use crate::error::{Error, Result};
 
-#[derive(Debug, Clone)]
-pub struct CompiledPattern {
-    pub name: String,
-    pub re: Regex,
-}
-
-/// Vector of named patterns + a `RegexSet` over the same patterns.
-/// `RegexSet::is_match` is a single DFA pass, ~O(n) instead of looping
-/// `Regex::is_match` per pattern. We only fall back to the per-pattern Regex
-/// (to identify which one fired) after the set has confirmed at least one
-/// match.
+/// Named patterns, all looked for in one pass over the command.
 #[derive(Debug, Clone)]
 pub struct PatternBank {
-    patterns: Vec<CompiledPattern>,
+    patterns: Vec<NamedPattern>,
     set: RegexSet,
 }
 
 impl PatternBank {
-    fn new(patterns: Vec<CompiledPattern>) -> Result<Self> {
-        let set = RegexSet::new(patterns.iter().map(|p| p.re.as_str()))
-            .map_err(|e| Error::usage(format!("regex set compile failed: {e}")))?;
+    fn new(patterns: Vec<NamedPattern>) -> Result<Self> {
+        let set = RegexSet::new(patterns.iter().map(|p| &p.pattern)).map_err(|all| {
+            // The set does not say which of them is wrong.
+            for p in &patterns {
+                if let Err(e) = Regex::new(&p.pattern) {
+                    return Error::usage(format!("bad regex in guard '{}': {e}", p.name));
+                }
+            }
+            Error::usage(format!("the guards do not compile together: {all}"))
+        })?;
         Ok(Self { patterns, set })
     }
 
-    fn matched(&self, cmd: &str) -> Option<&CompiledPattern> {
-        if self.patterns.is_empty() {
-            return None;
-        }
-        let m = self.set.matches(cmd);
-        if !m.matched_any() {
-            return None;
-        }
-        let first = m.iter().next()?;
+    /// The first pattern found in `cmd`, in the order of the config.
+    fn matched(&self, cmd: &str) -> Option<&NamedPattern> {
+        let first = self.set.matches(cmd).iter().next()?;
         self.patterns.get(first)
     }
 }
@@ -79,21 +70,13 @@ impl CompiledGuards {
         let mut deny = Vec::new();
         let mut confirm = Vec::new();
         if g.use_default_deny {
-            for p in default_deny_patterns() {
-                deny.push(compile_one(&p)?);
-            }
+            deny = default_deny_patterns();
         }
         if g.use_default_confirm {
-            for p in default_confirm_patterns() {
-                confirm.push(compile_one(&p)?);
-            }
+            confirm = default_confirm_patterns();
         }
-        for p in &g.deny {
-            deny.push(compile_one(p)?);
-        }
-        for p in &g.confirm {
-            confirm.push(compile_one(p)?);
-        }
+        deny.extend_from_slice(&g.deny);
+        confirm.extend_from_slice(&g.confirm);
         Ok(Self {
             deny: PatternBank::new(deny)?,
             confirm: PatternBank::new(confirm)?,
@@ -110,7 +93,7 @@ impl CompiledGuards {
         if let Some(p) = self.deny.matched(cmd) {
             return GuardCheck::Deny {
                 pattern_name: p.name.clone(),
-                pattern: p.re.as_str().to_string(),
+                pattern: p.pattern.clone(),
             };
         }
         if self.read_only && looks_writeful(cmd) {
@@ -661,15 +644,6 @@ fn owned_paths(cfg: &Config) -> Arc<[String]> {
     Arc::from(out)
 }
 
-fn compile_one(p: &NamedPattern) -> Result<CompiledPattern> {
-    let re = Regex::new(&p.pattern)
-        .map_err(|e| Error::usage(format!("bad regex in guard '{}': {e}", p.name)))?;
-    Ok(CompiledPattern {
-        name: p.name.clone(),
-        re,
-    })
-}
-
 /// Commands that always write/mutate filesystem state. Matched on the first
 /// token of each pipeline segment, case-insensitive. Read-only mode blocks
 /// any segment whose first token is in this set.
@@ -907,6 +881,20 @@ fn parse_segments(cmd: &str) -> Vec<Segment> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_pattern_that_does_not_compile_is_named() {
+        let pattern = |name: &str, pattern: &str| NamedPattern {
+            name: name.into(),
+            pattern: pattern.into(),
+        };
+        let guards = Guards {
+            deny: vec![pattern("fine", "x"), pattern("typo", "rm (")],
+            ..Guards::default()
+        };
+        let e = CompiledGuards::compile(&guards).unwrap_err();
+        assert!(e.text.starts_with("bad regex in guard 'typo':"), "{e}");
+    }
 
     #[test]
     fn deny_rm_rf_root() {
