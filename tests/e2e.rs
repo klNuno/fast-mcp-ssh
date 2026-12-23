@@ -5,12 +5,14 @@
 use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Output, Stdio};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant};
 
@@ -53,17 +55,9 @@ impl Host {
             assert!(made.unwrap().success());
         }
         std::fs::copy(dir.path().join("id_test.pub"), dir.path().join("allowed")).unwrap();
-        let port = std::net::TcpListener::bind("127.0.0.1:0")
-            .and_then(|l| l.local_addr())
-            .unwrap()
-            .port();
+        let started = (0..5).find_map(|_| listen(dir.path(), sshd));
+        let (sshd, port) = started.expect("an sshd that listens");
         let at = dir.path().display();
-        let config = format!(
-            "Port {port}\nListenAddress 127.0.0.1\nHostKey {at}/host_key\n\
-             AuthorizedKeysFile {at}/allowed\nStrictModes no\nUsePAM no\nPidFile none\n\
-             PasswordAuthentication no\nMaxStartups 200\n{sshd}\n"
-        );
-        std::fs::write(dir.path().join("sshd_config"), config).unwrap();
         let user = output(Command::new("id").arg("-un"));
         let hosts = format!(
             "[defaults]\n{settings}\n\
@@ -78,20 +72,7 @@ impl Host {
         std::fs::write(&path, hosts).unwrap();
         std::fs::set_permissions(&path, PermissionsExt::from_mode(0o600)).unwrap();
         std::fs::create_dir(dir.path().join("work")).unwrap();
-        let sshd = Command::new(SSHD)
-            .args(["-D", "-E"])
-            .arg(dir.path().join("sshd.log"))
-            .arg("-f")
-            .arg(dir.path().join("sshd_config"))
-            .spawn()
-            .unwrap();
-        let host = Self { dir, sshd, port };
-        let start = Instant::now();
-        while std::net::TcpStream::connect(("127.0.0.1", port)).is_err() {
-            assert!(start.elapsed() < PATIENCE, "{}", host.log());
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        Some(host)
+        Some(Self { dir, sshd, port })
     }
 
     /// Another one, "old", whose connections open `sessions` in all.
@@ -166,6 +147,41 @@ impl Drop for Host {
         }
         let _ = self.sshd.kill();
         let _ = self.sshd.wait();
+    }
+}
+
+/// Starts an sshd on a port that was free. `None` when somebody else has taken
+/// it meanwhile.
+fn listen(dir: &Path, settings: &str) -> Option<(Child, u16)> {
+    let free = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = free.local_addr().unwrap().port();
+    drop(free);
+    let at = dir.display();
+    let config = format!(
+        "Port {port}\nListenAddress 127.0.0.1\nHostKey {at}/host_key\n\
+         AuthorizedKeysFile {at}/allowed\nStrictModes no\nUsePAM no\nPidFile none\n\
+         PasswordAuthentication no\nMaxStartups 200\n{settings}\n"
+    );
+    let (config_file, log_file) = (dir.join("sshd_config"), dir.join("sshd.log"));
+    std::fs::write(&config_file, config).unwrap();
+    let mut sshd = Command::new(SSHD)
+        .args(["-D", "-E"])
+        .arg(&log_file)
+        .arg("-f")
+        .arg(&config_file)
+        .spawn()
+        .unwrap();
+    let start = Instant::now();
+    loop {
+        let log = std::fs::read_to_string(&log_file).unwrap_or_default();
+        if log.contains("Server listening") {
+            return Some((sshd, port));
+        }
+        if sshd.try_wait().unwrap().is_some() {
+            return None;
+        }
+        assert!(start.elapsed() < PATIENCE, "{log}");
+        std::thread::sleep(Duration::from_millis(20));
     }
 }
 
@@ -442,6 +458,51 @@ fn job_id(text: &str) -> String {
 /// Where the answer of `forward` says to connect.
 fn local_address(text: &str) -> &str {
     text[1..].split(' ').next().unwrap()
+}
+
+/// A client of a forwarded port, once the first byte has reached it.
+fn client_of(said: &str) -> TcpStream {
+    let mut client = TcpStream::connect(local_address(said)).unwrap();
+    let limit = Duration::from_secs(5);
+    client.set_read_timeout(Some(limit)).unwrap();
+    client.read_exact(&mut [0]).unwrap();
+    client
+}
+
+/// A port that sends zeros without end to each of its clients.
+struct Endless {
+    port: u16,
+    sent: Arc<AtomicUsize>,
+}
+
+impl Endless {
+    fn start() -> Self {
+        let source = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = source.local_addr().unwrap().port();
+        let sent = Arc::new(AtomicUsize::new(0));
+        let total = Arc::clone(&sent);
+        std::thread::spawn(move || {
+            for stream in source.incoming() {
+                let (mut stream, total) = (stream.unwrap(), Arc::clone(&total));
+                std::thread::spawn(move || {
+                    while let Ok(n) = stream.write(&[0; 65536]) {
+                        total.fetch_add(n, Ordering::Relaxed);
+                    }
+                });
+            }
+        });
+        Self { port, sent }
+    }
+
+    /// Until its clients, who read nothing, have filled all there is on the way.
+    fn settle(&self) {
+        let mut before = 0;
+        wait_until("nothing goes through any more", || {
+            std::thread::sleep(Duration::from_millis(200));
+            let now = self.sent.load(Ordering::Relaxed);
+            std::mem::replace(&mut before, now) == now
+        });
+    }
 }
 
 /// What a copy under way has written so far.
@@ -1114,7 +1175,7 @@ fn a_port_leads_through_the_host() {
     let port = host.port.to_string();
     let said = mcp.ok("forward", json!({ "host": "box", "to": port }));
     let mut banner = String::new();
-    let stream = std::net::TcpStream::connect(local_address(&said)).unwrap();
+    let stream = TcpStream::connect(local_address(&said)).unwrap();
     BufReader::new(stream).read_line(&mut banner).unwrap();
     assert!(banner.starts_with("SSH-2.0-"), "{banner}");
     let said = mcp.error("forward", json!({ "host": "box", "to": "127.0.0.1:1" }));
@@ -1124,6 +1185,62 @@ fn a_port_leads_through_the_host() {
     let forwards = host.audit("forward");
     assert_eq!(forwards.len(), 3, "{forwards:?}");
     assert!(forwards[2]["error"].is_string(), "{forwards:?}");
+}
+
+#[test]
+fn open_ports_leave_the_commands_their_places() {
+    let limits = "max_channels_per_host = 2\nmax_connections_per_host = 1";
+    let Some(host) = Host::start(limits) else {
+        return;
+    };
+    let mut mcp = Mcp::start(&host);
+    let said = mcp.ok("forward", json!({ "host": "box", "to": host.port }));
+    let clients: Vec<_> = (0..10).map(|_| client_of(&said)).collect();
+    let start = Instant::now();
+    assert_eq!(mcp.sh("echo on"), "on");
+    let took = start.elapsed();
+    assert!(took < Duration::from_secs(5), "{took:?}");
+    assert_eq!(host.logins(), 1);
+    drop(clients);
+}
+
+#[test]
+fn a_burst_of_slow_clients_holds_no_command_up() {
+    let limits = "max_channels_per_host = 2\nmax_connections_per_host = 3";
+    let Some(host) = Host::start(limits) else {
+        return;
+    };
+    let mut mcp = Mcp::start(&host);
+    let job = json!({ "host": "box", "cmd": "sleep 100", "background": true });
+    mcp.ok("exec", job);
+    let source = Endless::start();
+    let said = mcp.ok("forward", json!({ "host": "box", "to": source.port }));
+    let clients: Vec<_> = (0..6)
+        .map(|_| TcpStream::connect(local_address(&said)).unwrap())
+        .collect();
+    source.settle();
+    let start = Instant::now();
+    assert_eq!(mcp.sh("echo on"), "on");
+    let took = start.elapsed();
+    assert!(took < Duration::from_secs(5), "{took:?}");
+    drop(clients);
+}
+
+#[test]
+fn a_port_that_never_answers_costs_no_connection() {
+    let Some(host) = Host::start("") else { return };
+    let mut mcp = Mcp::start(&host);
+    assert_eq!(mcp.sh("echo on"), "on");
+    // Once its queue is full, a port gives new clients no answer at all.
+    let full = TcpListener::bind("127.0.0.1:0").unwrap();
+    let to = full.local_addr().unwrap();
+    let wait = Duration::from_millis(300);
+    let queue: Vec<_> = std::iter::from_fn(|| TcpStream::connect_timeout(&to, wait).ok()).collect();
+    let said = mcp.error("forward", json!({ "host": "box", "to": to.to_string() }));
+    assert_eq!(said, format!("box cannot reach {to} (no answer)"));
+    assert_eq!(mcp.sh("echo on"), "on");
+    assert_eq!(host.logins(), 1);
+    drop(queue);
 }
 
 #[test]
@@ -1272,10 +1389,9 @@ fn one_that_does_not_read_holds_nobody_up() {
         .stdout(Stdio::piped())
         .spawn()
         .unwrap();
-    // Long enough to fill all there is on the way.
-    let settle = || std::thread::sleep(Duration::from_millis(700));
     slow.stdout.as_mut().unwrap().read_exact(&mut [0]).unwrap();
-    settle();
+    // Long enough to fill all there is on the way.
+    std::thread::sleep(Duration::from_millis(700));
     let mut mcp = Mcp::start(&host);
     let start = Instant::now();
     assert_eq!(mcp.sh("echo on"), "on");
@@ -1291,19 +1407,10 @@ fn one_that_does_not_read_holds_nobody_up() {
     assert_eq!(output(&mut sh), "50000000");
 
     // The same for a client of a port.
-    let source = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = source.local_addr().unwrap().port();
-    std::thread::spawn(move || {
-        // The first only sees whether the port answers.
-        for stream in source.incoming() {
-            let mut stream = stream.unwrap();
-            std::thread::spawn(move || while stream.write_all(&[0; 65536]).is_ok() {});
-        }
-    });
-    let said = mcp.ok("forward", json!({ "host": "box", "to": port }));
-    let mut client = std::net::TcpStream::connect(local_address(&said)).unwrap();
-    client.read_exact(&mut [0]).unwrap();
-    settle();
+    let source = Endless::start();
+    let said = mcp.ok("forward", json!({ "host": "box", "to": source.port }));
+    let _client = client_of(&said);
+    source.settle();
     assert_eq!(mcp.sh("echo on"), "on");
     let took = start.elapsed();
     assert!(took < Duration::from_secs(5), "{took:?}");

@@ -7,6 +7,7 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::pin::pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime};
@@ -69,6 +70,9 @@ struct Links {
 struct Slot {
     link: Arc<Link>,
     used: usize,
+    /// Those among them that are ports. A host counts its sessions only, and
+    /// so does `room`.
+    ports: usize,
     room: usize,
     idle_since: Instant,
     /// The channel of the next command.
@@ -106,6 +110,8 @@ pub struct Lease {
     open: bool,
     /// Counted in [`Slot::busy`].
     busy: bool,
+    /// Counted in [`Slot::ports`].
+    port: bool,
 }
 
 pub enum Open<'a> {
@@ -229,6 +235,12 @@ impl Pool {
                     lease.retire(false);
                     last = Some(e.to_string());
                 }
+                // The port may be the one that does not answer.
+                (Err(_), Open::Tcp(addr, port)) if lease.answers().await => {
+                    return Err(Error::failed(format!(
+                        "{host} cannot reach {addr}:{port} (no answer)"
+                    )));
+                }
                 (Err(_), _) => {
                     lease.retire(true);
                     last = Some("no answer".into());
@@ -278,16 +290,21 @@ impl Pool {
                 let no_more = paused || alive + links.opening >= most;
                 // The first that has room, so that the others can empty.
                 let slots = &links.slots;
-                let open = slots.iter().enumerate().filter(|(_, s)| s.has_room());
-                let found = match open.clone().find(|(_, s)| s.suits(load)) {
-                    None if no_more => open.min_by_key(|(_, s)| (s.load != load, s.busy)),
+                let open = slots.iter().enumerate().filter(|(_, s)| s.has_room(load));
+                let found = match open.clone().find(|(_, s)| s.suits(load, room)) {
+                    // Those that are being opened may suit.
+                    None if no_more && links.opening == 0 => {
+                        open.min_by_key(|(_, s)| (s.load != load, s.busy))
+                    }
                     found => found,
                 };
                 if let Some(slot) = found.map(|(i, _)| i).map(|i| &mut links.slots[i]) {
                     if slot.busy == 0 {
                         slot.load = load;
                     }
+                    let port = load == Load::Tcp;
                     slot.used += 1;
+                    slot.ports += usize::from(port);
                     slot.busy += 1;
                     return Ok(Lease {
                         pool: Arc::clone(self),
@@ -295,6 +312,7 @@ impl Pool {
                         link: Arc::clone(&slot.link),
                         open: false,
                         busy: true,
+                        port,
                     });
                 }
                 let since = match &waiting {
@@ -362,6 +380,7 @@ impl Pool {
                     links.slots.push(Slot {
                         link: Arc::new(link),
                         used: 0,
+                        ports: 0,
                         room,
                         idle_since: Instant::now(),
                         ahead: None,
@@ -493,19 +512,29 @@ impl Links {
 }
 
 impl Slot {
+    fn sessions(&self) -> usize {
+        self.used - self.ports
+    }
+
     /// The channel opened ahead is always one more that the host accepts.
-    fn has_room(&self) -> bool {
-        self.ahead.is_some() || self.used < self.room
+    fn has_room(&self, load: Load) -> bool {
+        load == Load::Tcp || self.ahead.is_some() || self.sessions() < self.room
     }
 
-    fn suits(&self, load: Load) -> bool {
-        self.busy == 0 || (self.load == load && load != Load::Flow)
+    /// Whether it is free, or carries the like. Only `together` ports share
+    /// one: whoever does not read holds up no more than those.
+    fn suits(&self, load: Load, together: usize) -> bool {
+        let shares = match load {
+            Load::Calls => true,
+            Load::Tcp => self.busy < together,
+            Load::Flow => false,
+        };
+        self.busy == 0 || (self.load == load && shares)
     }
 
-    /// The places taken now, and those of the sessions that ended after the
-    /// first `ended` ones.
-    fn used_since(&self, ended: u64) -> usize {
-        self.used + (self.ended - ended) as usize
+    /// The sessions of now, and those that ended after the first `ended` ones.
+    fn sessions_since(&self, ended: u64) -> usize {
+        self.sessions() + (self.ended - ended) as usize
     }
 }
 
@@ -601,23 +630,33 @@ impl Lease {
         let (tell, told) = oneshot::channel();
         tokio::spawn(async move {
             let session = to.is_none();
-            let opening = async {
+            let (pool, link) = (Arc::clone(&self.pool), Arc::clone(&self.link));
+            let host = self.host.clone();
+            let mut opening = pin!(async {
                 match to {
-                    None => self.pool.session(&self.host, &self.link).await,
+                    None => pool.session(&host, &link).await,
                     Some((addr, port)) => {
-                        let handle = self.handle();
                         let from = "127.0.0.1";
+                        let handle = link.handle();
                         let opened = handle.channel_open_direct_tcpip(addr, port, from, 0);
                         (0, opened.await)
                     }
                 }
-            };
-            let (ended, opened) = match tokio::time::timeout(OPEN_TIMEOUT, opening).await {
+            });
+            let (ended, opened) = match tokio::time::timeout(OPEN_TIMEOUT, &mut opening).await {
                 Ok((ended, opened)) => (ended, Ok(opened)),
                 Err(e) => (0, Err(e)),
             };
+            let late = opened.is_err();
             self.open = session && matches!(opened, Ok(Ok(_)));
             if let Err((_lease, _, Ok(Ok(channel)))) = tell.send((self, ended, opened)) {
+                close(channel).await;
+            }
+            // A port may answer after all.
+            if late
+                && !session
+                && let (_, Ok(channel)) = opening.await
+            {
                 close(channel).await;
             }
         });
@@ -632,6 +671,13 @@ impl Lease {
             self.pool.slot(&self.host, &self.link, |s| s.busy -= 1);
             self.pool.changed.notify_waiters();
         }
+    }
+
+    /// Asks the host whether it is there.
+    async fn answers(&self) -> bool {
+        let ping = self.handle().send_ping();
+        let answered = tokio::time::timeout(OPEN_TIMEOUT, ping).await.is_ok();
+        answered && !self.handle().is_closed()
     }
 
     /// The host answered on this connection.
@@ -667,7 +713,7 @@ impl Lease {
             let mut hosts = self.pool.lock();
             let slot = hosts.get_mut(&self.host).and_then(|l| l.slot(&self.link));
             let Some(slot) = slot else { return };
-            if slot.ahead.is_some() || slot.asked_ahead || slot.used >= slot.room {
+            if slot.ahead.is_some() || slot.asked_ahead || slot.sessions() >= slot.room {
                 return;
             }
             slot.asked_ahead = true;
@@ -688,7 +734,7 @@ impl Lease {
                         slot.ahead = Some(channel);
                     }
                     Err(russh::Error::ChannelOpenFailure(_)) => {
-                        slot.room = slot.used_since(ended).max(1);
+                        slot.room = slot.sessions_since(ended).max(1);
                     }
                     Err(_) => {}
                 }
@@ -702,7 +748,7 @@ impl Lease {
     /// one, and so not a matter of number.
     fn is_full(&self, ended: u64) -> bool {
         let full = self.pool.slot(&self.host, &self.link, |slot| {
-            let others = slot.used_since(ended) - 1;
+            let others = slot.sessions_since(ended) - 1;
             if others > 0 || slot.asked_ahead {
                 slot.room = others.max(1);
                 return true;
@@ -727,6 +773,7 @@ impl Drop for Lease {
     fn drop(&mut self) {
         self.pool.slot(&self.host, &self.link, |slot| {
             slot.used -= 1;
+            slot.ports -= usize::from(self.port);
             slot.busy -= usize::from(self.busy);
             slot.ended += u64::from(self.open);
             slot.idle_since = Instant::now();
