@@ -2,6 +2,7 @@
 
 use std::borrow::Cow;
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -9,6 +10,7 @@ use russh::client::{self, Handle};
 use russh::keys::ssh_key::{Algorithm, EcdsaCurve, HashAlg};
 use russh::keys::{PrivateKeyWithHashAlg, load_secret_key};
 use russh::{Names, Preferred};
+use zeroize::Zeroizing;
 
 use crate::config::{AuthMethod, Defaults, Host, StrictHostKey};
 use crate::error::{Error, Result};
@@ -19,6 +21,8 @@ pub type SshHandle = Handle<Handler>;
 /// russh refuses more than this.
 const MAX_PACKET: u32 = 65_535;
 const WINDOW: u32 = 8 * 1024 * 1024;
+/// For `password_command`: a vault may have to start first.
+const PASSWORD_LIMIT: Duration = Duration::from_secs(60);
 
 /// `Preferred::DEFAULT` without `ssh-rsa`, whose signatures are SHA-1. RSA
 /// host keys still work through rsa-sha2.
@@ -213,7 +217,13 @@ pub async fn login(
             )));
         }
     };
-    let key = tokio::time::timeout(limit, authenticate(&mut handle, name, host, last_key))
+    // Has its own limit: a vault can take longer to open than a host to answer.
+    let password = match host.auth {
+        AuthMethod::Password => password(name, host).await?,
+        _ => Zeroizing::default(),
+    };
+    let login = authenticate(&mut handle, name, host, last_key, &password);
+    let key = tokio::time::timeout(limit, login)
         .await
         .map_err(|_| Error::connect(format!("{place} did not answer the login")))??;
     if let Err(e) = pins.note_server(&host.addr, host.port, &taken.server) {
@@ -239,18 +249,16 @@ async fn authenticate(
     name: &str,
     host: &Host,
     last_key: Option<PathBuf>,
+    password: &str,
 ) -> Result<Option<PathBuf>> {
     let accepted = match host.auth {
         AuthMethod::Key => return with_keys(handle, name, host, last_key).await.map(Some),
         AuthMethod::Agent => with_agent(handle, &host.user).await?,
-        AuthMethod::Password => {
-            let password = password(name, host).await?;
-            handle
-                .authenticate_password(&host.user, password.as_str())
-                .await
-                .map_err(|e| Error::connect(format!("login to {name}: {}", plain(&e))))?
-                .success()
-        }
+        AuthMethod::Password => handle
+            .authenticate_password(&host.user, password)
+            .await
+            .map_err(|e| Error::connect(format!("login to {name}: {}", plain(&e))))?
+            .success(),
     };
     if accepted {
         Ok(None)
@@ -318,41 +326,49 @@ async fn load_key(path: &Path) -> Result<russh::keys::PrivateKey> {
         .map_err(|e| Error::connect(format!("key {}: {e}", path.display())))
 }
 
-async fn password(name: &str, host: &Host) -> Result<zeroize::Zeroizing<String>> {
+async fn password(name: &str, host: &Host) -> Result<Zeroizing<String>> {
     let Some(command) = &host.password_command else {
         return match &host.password {
-            Some(p) => Ok(zeroize::Zeroizing::new(p.expose().to_string())),
+            Some(p) => Ok(Zeroizing::new(p.expose().to_string())),
             None => Err(Error::connect(format!(
                 "{name} logs in with a password and hosts.toml has none: the user adds `password` \
                  or `password_command` to [host.{name}], or switches it to a key"
             ))),
         };
     };
-    let mut shell = if cfg!(windows) {
-        let mut c = std::process::Command::new("cmd");
-        c.arg("/c");
-        c
-    } else {
-        let mut c = std::process::Command::new("sh");
-        c.arg("-c");
-        c
+    #[cfg(windows)]
+    let mut shell = {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let mut cmd = tokio::process::Command::new("cmd");
+        // With /s it takes off the outer quotes, and leaves those in between.
+        cmd.args(["/d", "/s", "/c"]);
+        cmd.raw_arg(format!("\"{command}\""));
+        cmd.creation_flags(CREATE_NO_WINDOW);
+        cmd
     };
-    shell.arg(command).stdin(std::process::Stdio::null());
-    let out = tokio::task::spawn_blocking(move || shell.output())
-        .await
-        .map_err(|e| Error::failed(e.to_string()))?
-        .map_err(|e| Error::connect(format!("password_command of {name}: {e}")))?;
-    let printed = zeroize::Zeroizing::new(out.stdout);
+    #[cfg(not(windows))]
+    let mut shell = {
+        let mut sh = tokio::process::Command::new("sh");
+        sh.arg("-c").arg(command);
+        sh
+    };
+    shell.stdin(Stdio::null()).kill_on_drop(true);
+    // Never its output, which may be the password.
+    let failed = |why: String| {
+        Error::connect(format!(
+            "password_command of {name} gave no password ({why}). The user can run it in a \
+             terminal to see more"
+        ))
+    };
+    let out = match tokio::time::timeout(PASSWORD_LIMIT, shell.output()).await {
+        Ok(out) => out.map_err(|e| failed(e.to_string()))?,
+        Err(_) => return Err(failed(format!("no end in {} s", PASSWORD_LIMIT.as_secs()))),
+    };
+    let printed = Zeroizing::new(out.stdout);
     let first = printed.split(|b| matches!(b, b'\n' | b'\r')).next();
     match first.map(String::from_utf8_lossy) {
-        Some(p) if out.status.success() && !p.is_empty() => {
-            Ok(zeroize::Zeroizing::new(p.into_owned()))
-        }
-        // Not its output: that may be the password.
-        _ => Err(Error::connect(format!(
-            "password_command of {name} gave no password ({})",
-            out.status
-        ))),
+        Some(p) if out.status.success() && !p.is_empty() => Ok(Zeroizing::new(p.into_owned())),
+        _ => Err(failed(out.status.to_string())),
     }
 }
 
@@ -402,7 +418,7 @@ mod tests {
             text.push_str(&format!("password = \"{p}\"\n"));
         }
         if let Some(c) = command {
-            text.push_str(&format!("password_command = \"{c}\"\n"));
+            text.push_str(&format!("password_command = '{c}'\n"));
         }
         toml::from_str(&text).unwrap()
     }
@@ -415,6 +431,9 @@ mod tests {
             get(host(Some("pw"), Some("echo fresh"))).await.unwrap(),
             "fresh"
         );
+        // Its quotes reach the shell as they are written.
+        let quoted = get(host(None, Some(r#"echo "a  b""#))).await.unwrap();
+        assert_eq!(quoted.trim_matches('"'), "a  b");
         assert!(get(host(None, None)).await.is_err());
         let failed = get(host(None, Some("echo leaked&& exit 3")))
             .await

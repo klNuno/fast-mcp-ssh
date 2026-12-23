@@ -37,7 +37,7 @@ russh = { version = "0.66", default-features = false, features = [
     "key-ecdsa", "key-rsa", "key-encryption", "hash-sha1",
 ] }
 russh-sftp = "4.0"
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "io-util", "io-std", "net", "fs", "time", "sync", "signal"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "io-util", "io-std", "net", "fs", "time", "sync", "signal", "process"] }
 tokio-util = { version = "0.7", features = ["rt"] }
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 bytes = "1"
