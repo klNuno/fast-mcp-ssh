@@ -11,9 +11,9 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Output, Stdio};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, channel};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use russh::keys::load_secret_key;
@@ -50,11 +50,9 @@ impl Host {
         let temp = std::env::temp_dir().canonicalize().unwrap();
         let dir = tempfile::tempdir_in(temp).unwrap();
         for key in ["host_key", "id_test"] {
-            let made = Command::new("ssh-keygen")
-                .args(["-q", "-t", "ed25519", "-N", "", "-f", key])
-                .current_dir(dir.path())
-                .status();
-            assert!(made.unwrap().success());
+            let mut make = Command::new("ssh-keygen");
+            make.args(["-q", "-t", "ed25519", "-N", "", "-f", key]);
+            assert!(succeeds(make.current_dir(dir.path())));
         }
         std::fs::copy(dir.path().join("id_test.pub"), dir.path().join("allowed")).unwrap();
         let started = (0..5).find_map(|_| listen(dir.path(), sshd));
@@ -125,14 +123,10 @@ impl Host {
     }
 
     fn cli(&self, args: &[&str], stdin: &[u8]) -> Output {
-        let mut child = self
-            .program()
-            .args(args)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
+        let mut program = self.program();
+        program.args(args).stdin(Stdio::piped());
+        program.stdout(Stdio::piped()).stderr(Stdio::piped());
+        let mut child = start(&mut program);
         let mut pipe = child.stdin.take().unwrap();
         let stdin = stdin.to_vec();
         let feed = std::thread::spawn(move || drop(pipe.write_all(&stdin)));
@@ -166,13 +160,9 @@ fn listen(dir: &Path, settings: &str) -> Option<(Child, u16)> {
     );
     let (config_file, log_file) = (dir.join("sshd_config"), dir.join("sshd.log"));
     std::fs::write(&config_file, config).unwrap();
-    let mut sshd = Command::new(SSHD)
-        .args(["-D", "-E"])
-        .arg(&log_file)
-        .arg("-f")
-        .arg(&config_file)
-        .spawn()
-        .unwrap();
+    let mut sshd = Command::new(SSHD);
+    sshd.args(["-D", "-E"]).arg(&log_file);
+    let mut sshd = start(sshd.arg("-f").arg(&config_file));
     let start = Instant::now();
     loop {
         let log = std::fs::read_to_string(&log_file).unwrap_or_default();
@@ -250,16 +240,12 @@ impl server::Handler for Old {
         line: &[u8],
         session: &mut Session,
     ) -> Result<(), Self::Error> {
-        let mut child = Command::new("sh")
-            .arg("-c")
-            .arg(OsStr::from_bytes(line))
-            .env("SHELL", "/bin/sh")
-            .process_group(0)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()?;
         session.channel_success(id)?;
+        let mut sh = Command::new("sh");
+        sh.arg("-c").arg(OsStr::from_bytes(line));
+        sh.env("SHELL", "/bin/sh").process_group(0);
+        sh.stdin(Stdio::null()).stdout(Stdio::piped());
+        let mut child = start(sh.stderr(Stdio::piped()));
         let (client, runtime) = (session.handle(), tokio::runtime::Handle::current());
         let (mut stdout, mut stderr) = (child.stdout.take().unwrap(), child.stderr.take().unwrap());
         std::thread::spawn(move || {
@@ -298,29 +284,51 @@ impl server::Handler for Old {
     }
 }
 
-/// The shared service, for as long as this is there.
-struct Hub(Child);
+/// Starts a process, one at a time. On macOS a pipe is made in two steps, and
+/// a process that another test starts in between keeps a copy of it: whoever
+/// waits for the end of that pipe then waits for the end of that process.
+fn start(command: &mut Command) -> Child {
+    static ALONE: Mutex<()> = Mutex::new(());
+    let _alone = ALONE.lock().unwrap_or_else(PoisonError::into_inner);
+    command.spawn().unwrap()
+}
 
-impl Hub {
-    fn start(host: &Host) -> Self {
-        let hub = host.program().arg("hub").stderr(Stdio::null()).spawn();
-        let hub = Self(hub.unwrap());
+fn succeeds(command: &mut Command) -> bool {
+    start(command).wait().unwrap().success()
+}
+
+fn finished(command: &mut Command) -> Output {
+    command.stdin(Stdio::null());
+    command.stdout(Stdio::piped()).stderr(Stdio::piped());
+    start(command).wait_with_output().unwrap()
+}
+
+fn output(command: &mut Command) -> String {
+    let output = finished(command);
+    String::from_utf8(output.stdout).unwrap().trim().to_string()
+}
+
+/// A process that runs for as long as this is there, even if the test fails.
+struct Running(Child);
+
+impl Running {
+    fn hub(host: &Host) -> Self {
+        Self::hub_from(host, &mut host.program())
+    }
+
+    fn hub_from(host: &Host, program: &mut Command) -> Self {
+        let hub = Self(start(program.arg("hub").stderr(Stdio::null())));
         let socket = host.path("home/hub.v1.sock");
         wait_until("the service listens", || socket.exists());
         hub
     }
 }
 
-impl Drop for Hub {
+impl Drop for Running {
     fn drop(&mut self) {
         let _ = self.0.kill();
         let _ = self.0.wait();
     }
-}
-
-fn output(command: &mut Command) -> String {
-    let output = command.output().unwrap();
-    String::from_utf8(output.stdout).unwrap().trim().to_string()
 }
 
 /// A client on the other end of stdin and stdout.
@@ -352,12 +360,8 @@ impl Mcp {
 
     /// Started, and nothing said yet.
     fn silent(host: &Host) -> Self {
-        let mut child = host
-            .program()
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap();
+        let mut program = host.program();
+        let mut child = start(program.stdin(Stdio::piped()).stdout(Stdio::piped()));
         let stdout = BufReader::new(child.stdout.take().unwrap());
         let (send, lines) = channel();
         std::thread::spawn(move || {
@@ -515,8 +519,7 @@ fn partials(host: &Host) -> String {
 
 fn is_alive(pid: &str) -> bool {
     let mut kill = Command::new("kill");
-    let asked = kill.args(["-0", pid.trim()]).stderr(Stdio::null()).status();
-    asked.unwrap().success()
+    succeeds(kill.args(["-0", pid.trim()]).stderr(Stdio::null()))
 }
 
 fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
@@ -891,8 +894,7 @@ fn a_lost_connection_is_told_then_replaced() {
     assert_eq!(host.logins(), 2);
     // Lost between two commands, it costs none.
     let sshd = mcp.sh("echo $PPID");
-    let killed = Command::new("kill").args(["-9", &sshd]).status();
-    assert!(killed.unwrap().success());
+    assert!(succeeds(Command::new("kill").args(["-9", &sshd])));
     std::thread::sleep(Duration::from_millis(100));
     assert_eq!(mcp.sh("echo again"), "again");
     assert_eq!(host.logins(), 3);
@@ -995,11 +997,9 @@ fn an_rsa_key_in_an_agent_logs_in() {
     let Some(host) = Host::start("") else {
         return;
     };
-    let made = Command::new("ssh-keygen")
-        .args(["-q", "-t", "rsa", "-b", "2048", "-N", "", "-f", "id_rsa"])
-        .current_dir(host.dir.path())
-        .status();
-    assert!(made.unwrap().success());
+    let mut make = Command::new("ssh-keygen");
+    make.args(["-q", "-t", "rsa", "-b", "2048", "-N", "", "-f", "id_rsa"]);
+    assert!(succeeds(make.current_dir(host.dir.path())));
     std::fs::copy(host.path("id_rsa.pub"), host.path("allowed")).unwrap();
     let hosts = host.path("home/hosts.toml");
     let with_agent = std::fs::read_to_string(&hosts)
@@ -1007,25 +1007,16 @@ fn an_rsa_key_in_an_agent_logs_in() {
         .replace("auth = \"key\"", "auth = \"agent\"");
     std::fs::write(&hosts, with_agent).unwrap();
     let socket = host.path("agent");
-    let mut agent = Command::new("ssh-agent")
-        .args(["-D", "-a"])
-        .arg(&socket)
-        .stdout(Stdio::null())
-        .spawn()
-        .unwrap();
+    let mut agent = Command::new("ssh-agent");
+    agent.args(["-D", "-a"]).arg(&socket).stdout(Stdio::null());
+    let _agent = Running(start(&mut agent));
     wait_until("the agent", || socket.exists());
-    let added = Command::new("ssh-add")
-        .args(["-q", "id_rsa"])
-        .current_dir(host.dir.path())
-        .env("SSH_AUTH_SOCK", &socket)
-        .status();
+    let mut add = Command::new("ssh-add");
+    add.args(["-q", "id_rsa"]).current_dir(host.dir.path());
+    assert!(succeeds(add.env("SSH_AUTH_SOCK", &socket)));
     let mut run = host.program();
     run.args(["exec", "box", "echo in"]);
-    let ran = run.env("SSH_AUTH_SOCK", &socket).output();
-    let _ = agent.kill();
-    let _ = agent.wait();
-    assert!(added.unwrap().success());
-    let ran = ran.unwrap();
+    let ran = finished(run.env("SSH_AUTH_SOCK", &socket));
     assert_eq!(ran.stdout, b"in\n", "{}", host.log());
 }
 
@@ -1300,8 +1291,8 @@ fn scripts_get_what_ssh_would_give() {
     // git and rsync take the program for ssh.
     let git = |args: &[&str]| {
         let ssh = format!("{PROGRAM} exec");
-        let done = Command::new("git")
-            .args(args)
+        let mut git = Command::new("git");
+        git.args(args)
             .current_dir(host.dir.path())
             .env("FAST_MCP_SSH_HOME", host.path("home"))
             .envs([
@@ -1311,9 +1302,8 @@ fn scripts_get_what_ssh_would_give() {
             .envs([
                 ("GIT_CONFIG_GLOBAL", "/dev/null"),
                 ("GIT_CONFIG_SYSTEM", "/dev/null"),
-            ])
-            .output()
-            .unwrap();
+            ]);
+        let done = finished(&mut git);
         assert!(
             done.status.success(),
             "{}",
@@ -1343,19 +1333,14 @@ fn scripts_get_what_ssh_would_give() {
 #[test]
 fn a_script_that_is_stopped_stops_its_command() {
     let Some(host) = Host::start("") else { return };
-    let mut child = host
-        .program()
-        .args(["exec", "box", "echo $$; sleep 100"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .spawn()
-        .unwrap();
+    let mut program = host.program();
+    program.args(["exec", "box", "echo $$; sleep 100"]);
+    let mut child = start(program.stdin(Stdio::null()).stdout(Stdio::piped()));
     let mut stdout = BufReader::new(child.stdout.take().unwrap());
     let mut pid = String::new();
     stdout.read_line(&mut pid).unwrap();
     assert!(is_alive(&pid), "{pid}");
-    let stopped = Command::new("kill").arg(child.id().to_string()).status();
-    assert!(stopped.unwrap().success());
+    assert!(succeeds(Command::new("kill").arg(child.id().to_string())));
     assert_eq!(child.wait().unwrap().code(), Some(143));
     wait_until("it stops", || !is_alive(&pid));
 
@@ -1363,39 +1348,32 @@ fn a_script_that_is_stopped_stops_its_command() {
     let huge = std::fs::File::create(host.path("work/huge")).unwrap();
     huge.set_len(64 << 30).unwrap();
     let to = format!("box:{}", host.text("there/"));
-    let mut child = host.program().args(["copy", "huge", &to]).spawn().unwrap();
+    // Left alone it would fill the disk.
+    let mut copy = Running(start(host.program().args(["copy", "huge", &to])));
     wait_until("it starts", || !partials(&host).is_empty());
-    let stopped = Command::new("kill").arg(child.id().to_string()).status();
-    assert!(stopped.unwrap().success());
-    assert_eq!(child.wait().unwrap().code(), Some(143));
+    assert!(succeeds(Command::new("kill").arg(copy.0.id().to_string())));
+    assert_eq!(copy.0.wait().unwrap().code(), Some(143));
     assert_eq!(partials(&host), "");
 
     // Its limit holds even when nobody reads what it prints.
-    let start = Instant::now();
-    let mut child = host
-        .program()
-        .args(["exec", "-t", "0.5", "box", "cat /dev/zero"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .spawn()
-        .unwrap();
+    let begun = Instant::now();
+    let mut program = host.program();
+    program.args(["exec", "-t", "0.5", "box", "cat /dev/zero"]);
+    let mut child = start(program.stdin(Stdio::null()).stdout(Stdio::piped()));
     assert_eq!(child.wait().unwrap().code(), Some(124));
-    let took = start.elapsed();
+    let took = begun.elapsed();
     assert!(took < Duration::from_secs(10), "{took:?}");
 }
 
 #[test]
 fn one_that_does_not_read_holds_nobody_up() {
     let Some(host) = Host::start("") else { return };
-    let _hub = Hub::start(&host);
-    let mut slow = host
-        .program()
-        .args(["exec", "box", "cat /dev/zero"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .spawn()
-        .unwrap();
-    slow.stdout.as_mut().unwrap().read_exact(&mut [0]).unwrap();
+    let _hub = Running::hub(&host);
+    let mut program = host.program();
+    program.args(["exec", "box", "cat /dev/zero"]);
+    let mut slow = Running(start(program.stdin(Stdio::null()).stdout(Stdio::piped())));
+    let stdout = slow.0.stdout.as_mut().unwrap();
+    stdout.read_exact(&mut [0]).unwrap();
     // Long enough to fill all there is on the way.
     std::thread::sleep(Duration::from_millis(700));
     let mut mcp = Mcp::start(&host);
@@ -1420,21 +1398,15 @@ fn one_that_does_not_read_holds_nobody_up() {
     assert_eq!(mcp.sh("echo on"), "on");
     let took = start.elapsed();
     assert!(took < Duration::from_secs(5), "{took:?}");
-    slow.kill().unwrap();
-    slow.wait().unwrap();
 }
 
 #[test]
 fn a_script_that_dies_gives_its_place_back() {
     let Some(host) = Host::start("") else { return };
-    let _hub = Hub::start(&host);
-    let mut child = host
-        .program()
-        .args(["exec", "box", "sleep 100 & echo $!"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .spawn()
-        .unwrap();
+    let _hub = Running::hub(&host);
+    let mut program = host.program();
+    program.args(["exec", "box", "sleep 100 & echo $!"]);
+    let mut child = start(program.stdin(Stdio::null()).stdout(Stdio::piped()));
     let mut pid = String::new();
     let mut stdout = BufReader::new(child.stdout.take().unwrap());
     stdout.read_line(&mut pid).unwrap();
@@ -1445,13 +1417,16 @@ fn a_script_that_dies_gives_its_place_back() {
     wait_until("its place is free", || hosts().contains(" 0 in use"));
     // As with ssh, what the command left in the background goes on.
     assert!(is_alive(&pid));
-    let _ = Command::new("kill").arg(pid.trim()).status();
+    succeeds(Command::new("kill").arg(pid.trim()));
 }
 
 #[test]
 fn sessions_share_the_service() {
     let Some(host) = Host::start("") else { return };
-    let mut hub = Hub::start(&host);
+    // It is stopped below, so it has a group of its own. When a process that has
+    // lost its parent leaves a group, macOS may send SIGHUP to all of it if one
+    // is stopped there, and on GitHub the runner itself is in the group of the tests.
+    let mut hub = Running::hub_from(&host, host.program().process_group(0));
     let socket = host.path("home/hub.v1.sock");
     let mode = std::fs::metadata(&socket).unwrap().permissions().mode();
     assert_eq!(mode & 0o777, 0o600);
@@ -1492,8 +1467,7 @@ fn sessions_share_the_service() {
     // One that is stuck is left aside.
     let signal = |name: &str| {
         let pid = hub.0.id().to_string();
-        let sent = Command::new("kill").args([name, &pid]).status();
-        assert!(sent.unwrap().success());
+        assert!(succeeds(Command::new("kill").args([name, &pid])));
     };
     signal("-STOP");
     let start = Instant::now();
