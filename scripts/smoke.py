@@ -135,15 +135,17 @@ class Smoke:
             "_meta": STATELESS,
         }
         mcp = McpStdio(self.cmd)
-        asked = mcp.recv(mcp.send("tools/call", call)).get("result", {})
-        if asked.get("resultType") != "input_required":
+        reply = mcp.recv(mcp.send("tools/call", call))
+        asked = reply.get("result", {}).get("inputRequests")
+        if asked:
+            answer = {key: {"action": "accept", "content": {"answer": "yes"}} for key in asked}
+            reply = mcp.recv(mcp.send("tools/call", {**call, "inputResponses": answer}))
+        blocks = reply.get("result", {}).get("content") or [{}]
+        ran = blocks[0].get("text", "").startswith("reboot-")
+        if ran and not asked:
             print("[SKIP] the user is asked: this config confirms nothing")
         else:
-            key = next(iter(asked["inputRequests"]))
-            answer = {key: {"action": "accept", "content": {"answer": "yes"}}}
-            done = mcp.recv(mcp.send("tools/call", {**call, "inputResponses": answer}))
-            text = done["result"]["content"][0]["text"]
-            self.check("the user is asked, then it runs", text.startswith("reboot-"), text)
+            self.check("the user is asked, then it runs", ran, reply)
         mcp.close()
 
     def scripts(self) -> None:
