@@ -1,6 +1,6 @@
 //! The real program against a real sshd, both started here. Skipped where
 //! sshd is not installed.
-#![cfg(target_os = "linux")]
+#![cfg(unix)]
 
 use std::collections::HashMap;
 use std::ffi::OsStr;
@@ -46,7 +46,9 @@ impl Host {
             assert!(std::env::var("CI").is_err(), "{SSHD} is missing");
             return None;
         }
-        let dir = tempfile::tempdir().unwrap();
+        // On macOS a link leads there, and answers name the place itself.
+        let temp = std::env::temp_dir().canonicalize().unwrap();
+        let dir = tempfile::tempdir_in(temp).unwrap();
         for key in ["host_key", "id_test"] {
             let made = Command::new("ssh-keygen")
                 .args(["-q", "-t", "ed25519", "-N", "", "-f", key])
@@ -512,7 +514,9 @@ fn partials(host: &Host) -> String {
 }
 
 fn is_alive(pid: &str) -> bool {
-    Path::new("/proc").join(pid.trim()).exists()
+    let mut kill = Command::new("kill");
+    let asked = kill.args(["-0", pid.trim()]).stderr(Stdio::null()).status();
+    asked.unwrap().success()
 }
 
 fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
@@ -565,7 +569,7 @@ fn folders_shells_and_stdin() {
     );
     // More than any buffer on the way, to a command that reads it late.
     let long = "0123456789abcde\n".repeat(200_000);
-    let call = json!({ "host": "box", "cmd": "sleep 0.3; wc -c", "stdin": long });
+    let call = json!({ "host": "box", "cmd": "sleep 0.3; wc -c | tr -d ' '", "stdin": long });
     assert_eq!(mcp.ok("exec", call), "3200000");
     // And to one that never does.
     let call = json!({ "host": "box", "cmd": "echo bye", "stdin": long });
@@ -728,7 +732,8 @@ fn a_command_gets_all_its_stdin_even_after_the_wait() {
     let Some(host) = Host::start("") else { return };
     let mut mcp = Mcp::start(&host);
     let long = "0123456789abcde\n".repeat(200_000);
-    let call = json!({ "host": "box", "cmd": "sleep 1; wc -c", "stdin": long, "timeout": 0.1 });
+    let cmd = "sleep 1; wc -c | tr -d ' '";
+    let call = json!({ "host": "box", "cmd": cmd, "stdin": long, "timeout": 0.1 });
     let said = mcp.ok("exec", call);
     assert!(said.starts_with("[still running after"), "{said}");
     assert_eq!(mcp.ok("job", json!({ "id": job_id(&said) })), "3200000");
@@ -943,6 +948,7 @@ fn a_place_is_free_once_the_host_has_ended_too() {
         "/usr/lib/openssh/sftp-server",
         "/usr/lib/ssh/sftp-server",
         "/usr/libexec/openssh/sftp-server",
+        "/usr/libexec/sftp-server",
     ];
     let Some(server) = servers.iter().find(|s| Path::new(s).exists()) else {
         return;

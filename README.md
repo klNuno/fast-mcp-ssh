@@ -243,7 +243,7 @@ them, and 0.5.0 against two other SSH servers.
 
 ```bash
 cargo install --path .                  # build and install from a clone
-cargo test --all-features               # on Linux, also against an sshd of its own
+cargo test --all-features               # on Linux and macOS, also against their own sshd
 cargo clippy --all-targets              # no warnings allowed in CI
 python scripts/smoke.py --host target   # against a real host, Windows included
 ```
