@@ -1,6 +1,7 @@
 //! The command line. Without a subcommand it is the MCP server; the others
 //! are for scripts, which get the same hosts, guards and connections.
 
+use std::cell::Cell;
 use std::future::pending;
 use std::io::{IsTerminal, Write};
 use std::path::PathBuf;
@@ -263,6 +264,13 @@ fn receiver(mut to: String, several: bool) -> String {
     to
 }
 
+/// Bytes that went through a command, for the log.
+#[derive(Default)]
+struct Moved {
+    sent: Cell<u64>,
+    received: Cell<u64>,
+}
+
 async fn run_exec(client: &Client, args: ExecArgs) -> Result<i32> {
     let (loaded, mut target) = client.config.find(Some(&args.host))?;
     if let Some(user) = args.user {
@@ -289,9 +297,12 @@ async fn run_exec(client: &Client, args: ExecArgs) -> Result<i32> {
         raw: true,
     };
     let entry = Entry::exec(&loaded.config.defaults, &target, command, None);
-    let done = pipe(client, request, args.timeout).await;
+    let moved = Moved::default();
+    let done = pipe(client, request, args.timeout, &moved).await;
     entry.end(Record {
         exit_code: done.as_ref().ok().copied(),
+        bytes_in: Some(moved.sent.get()).filter(|sent| *sent > 0),
+        bytes_out: Some(moved.received.get()),
         error: done.as_ref().err(),
         ..Record::default()
     });
@@ -316,7 +327,12 @@ fn confirm(loaded: &Arc<Loaded>, target: &Target, command: &str) -> Result<()> {
 }
 
 /// Joins a command to the stdin, stdout and stderr of this process.
-async fn pipe(client: &Client, request: Exec, limit: Option<Duration>) -> Result<i32> {
+async fn pipe(
+    client: &Client,
+    request: Exec,
+    limit: Option<Duration>,
+    moved: &Moved,
+) -> Result<i32> {
     let has_stdin = request.stdin;
     let (_, stream) = client.ask(&Request::Exec(request)).await?;
     let (r, w) = tokio::io::split(stream);
@@ -332,6 +348,7 @@ async fn pipe(client: &Client, request: Exec, limit: Option<Duration>) -> Result
             }
             let piece = Order::Stdin(Bytes::copy_from_slice(&buf[..n]));
             orders.lock().await.order(&piece).await?;
+            moved.sent.update(|all| all + n as u64);
         }
         orders.lock().await.order(&Order::StdinEnd).await
     };
@@ -346,8 +363,8 @@ async fn pipe(client: &Client, request: Exec, limit: Option<Duration>) -> Result
         let (mut stdout, mut stderr) = (tokio::io::stdout(), tokio::io::stderr());
         loop {
             let written = match events.event().await? {
-                Some(Event::Stdout(bytes)) => print(&mut stdout, bytes).await,
-                Some(Event::Stderr(bytes)) => print(&mut stderr, bytes).await,
+                Some(Event::Stdout(bytes)) => print(&mut stdout, bytes, moved).await,
+                Some(Event::Stderr(bytes)) => print(&mut stderr, bytes, moved).await,
                 Some(Event::Taken(n)) => {
                     window.add_permits(n as usize);
                     Ok(())
@@ -415,7 +432,12 @@ async fn interrupted() -> i32 {
     }
 }
 
-async fn print(out: &mut (impl AsyncWriteExt + Unpin), bytes: Bytes) -> std::io::Result<()> {
+async fn print(
+    out: &mut (impl AsyncWriteExt + Unpin),
+    bytes: Bytes,
+    moved: &Moved,
+) -> std::io::Result<()> {
+    moved.received.update(|all| all + bytes.len() as u64);
     out.write_all(&bytes).await?;
     out.flush().await
 }

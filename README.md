@@ -143,6 +143,9 @@ GIT_SSH_COMMAND="fast-mcp-ssh exec" GIT_SSH_VARIANT=simple git clone web:repo.gi
 rsync -a -e "fast-mcp-ssh exec" dist/ web:/srv/shop/release/
 ```
 
+Git Bash on Windows rewrites a command or a folder that starts with `/`. Run
+`export MSYS_NO_PATHCONV=1` there first.
+
 ## One service for all sessions
 
 Each session opens its own connections, and its jobs end with it. On Linux and

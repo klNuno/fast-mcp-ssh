@@ -1138,6 +1138,9 @@ fn scripts_get_what_ssh_would_give() {
         (&b"\x00\xff\r\n"[..], &b"err\n"[..])
     );
     assert_eq!(done.status.code(), Some(5));
+    let line = &host.audit("exec")[0];
+    let sizes = (line["bytes_in"].as_u64(), line["bytes_out"].as_u64());
+    assert_eq!(sizes, (Some(4), Some(8)));
     let big = vec![42u8; 5_000_000];
     assert_eq!(host.cli(&["exec", "box", "cat"], &big).stdout, big);
     // To the last byte, even when the exit code comes first.
