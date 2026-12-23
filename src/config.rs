@@ -206,9 +206,17 @@ impl Host {
 }
 
 /// A password read from the config. Never printed, wiped when dropped.
-#[derive(Clone, PartialEq, Eq, Deserialize)]
-#[serde(transparent)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Secret(zeroize::Zeroizing<String>);
+
+impl<'de> Deserialize<'de> for Secret {
+    fn deserialize<D: serde::Deserializer<'de>>(given: D) -> std::result::Result<Self, D::Error> {
+        // serde's own words would quote what it found.
+        let text = zeroize::Zeroizing::deserialize(given);
+        text.map(Self)
+            .map_err(|_| serde::de::Error::custom("a password goes between quotes"))
+    }
+}
 
 impl Secret {
     pub fn expose(&self) -> &str {
@@ -380,8 +388,12 @@ impl Config {
         warn_if_world_readable(path, "hosts.toml");
         let raw = std::fs::read_to_string(path)
             .map_err(|e| Error::usage(format!("{}: {e}", path.display())))?;
-        let mut cfg: Config = toml::from_str(&raw)
-            .map_err(|e| Error::usage(format!("{}: {}", path.display(), e.to_string().trim())))?;
+        let mut cfg: Config = toml::from_str(&raw).map_err(|e| {
+            // Without the line itself, as toml shows it: it can be a password.
+            let start = e.span().map_or(0, |at| at.start);
+            let line = 1 + raw.bytes().take(start).filter(|b| *b == b'\n').count();
+            Error::usage(format!("{}, line {line}: {}", path.display(), e.message()))
+        })?;
         if cfg.defaults.import_ssh_config {
             cfg.merge_ssh_config();
         }
@@ -1160,6 +1172,25 @@ mod tests {
             e.text.starts_with("unknown host 'c'") && e.text.contains("no longer loads"),
             "{e}"
         );
+    }
+
+    #[test]
+    fn a_broken_file_does_not_show_its_passwords() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("hosts.toml");
+        for (line, at) in [
+            ("password = \"hunter2", 4),
+            ("password = hunter2", 4),
+            ("password = 'hunter2'\npassword = 'hunter2'", 5),
+            ("password = 'hunter2' port = 22", 4),
+            ("password = 7355608", 4),
+        ] {
+            let host = "[host.a]\naddr = \"10.0.0.1\"\nuser = \"me\"";
+            std::fs::write(&path, format!("{host}\n{line}\n")).unwrap();
+            let e = Config::load(&path).unwrap_err().text;
+            assert!(!e.contains("hunter2") && !e.contains("7355608"), "{e}");
+            assert!(e.contains(&format!("line {at}: ")), "{e}");
+        }
     }
 
     #[test]
