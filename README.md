@@ -41,7 +41,8 @@ style.css
 - Quotes, `$`, heredocs and scripts of several lines arrive as they were
   written, on Linux, macOS and Windows hosts.
 - One connection per host stays open, so a call costs a round trip.
-- Regex guards speak before anything is sent, and every call is logged.
+- Regex guards speak before anything is sent, and every command, copy and
+  forward is logged.
 
 ## Install
 
@@ -104,10 +105,10 @@ Their descriptions name your hosts, so an agent has nothing to look up first.
 | `timeout` | Seconds to wait before the command becomes a job. By default 120, or 50 for a client that does not follow progress |
 | `background` | Do not wait |
 
-Copies of folders send only what changed. A file replaces the old one in one
-step, once it is whole. A link to a file is copied as that file. Links to
-folders, what a guard protects and names the other side cannot have stay
-behind, and the answer lists them.
+Copies of folders and of `dir/*.log` send only what changed. A file replaces the
+old one in one step, once it is whole. A link to a file is copied as that file.
+Links to folders, what a guard protects and names the other side cannot have
+stay behind, and the answer lists them.
 
 What an answer looks like when there is more to say than the output:
 
@@ -189,8 +190,8 @@ shadow files and cloud credentials, local writes to `~/.bashrc` or to an
 autostart folder.
 
 Host keys are pinned on first use, or have to be known already with `strict`.
-Every call lands in `~/.fast-mcp-ssh/audit.log` as NDJSON, with credentials
-scrubbed.
+Every command, copy and forward lands in `~/.fast-mcp-ssh/audit.log` as NDJSON,
+with credentials scrubbed. That includes what a guard refused.
 
 Guards stop accidents, not an adversary who controls the model. The boundary is
 what the remote account may do. Threat model: [SECURITY.md](./SECURITY.md).

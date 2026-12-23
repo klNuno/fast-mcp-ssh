@@ -2,7 +2,7 @@
 //! and the word of the user.
 
 use std::collections::HashMap;
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Instant;
 
 use crate::audit::{self, Record, shorten};
@@ -27,25 +27,41 @@ pub struct Question {
     pub key: String,
     pub text: String,
     rule: String,
+    loaded: Arc<Loaded>,
+    target: Target,
+    command: String,
 }
 
 impl Question {
     pub fn refused(&self) -> Error {
-        Error::blocked(
-            &self.rule,
-            "the user said no. Do not look for another way to do it, ask them",
-        )
+        self.turned_down("the user said no. Do not look for another way to do it, ask them")
     }
 
     /// For a client that cannot show a question.
     pub fn unanswered(&self) -> Error {
-        Error::blocked(
-            &self.rule,
+        self.turned_down(
             "it needs a yes from the user, and this client has no way to ask them. \
              Tell them the command, so that they run it themselves or change \
              the `confirm` guards in hosts.toml",
         )
     }
+
+    fn turned_down(&self, why: &str) -> Error {
+        blocked(&self.loaded, &self.target, &self.command, &self.rule, why)
+    }
+}
+
+/// Refuses a command, and writes it down.
+fn blocked(loaded: &Loaded, target: &Target, command: &str, rule: &str, why: &str) -> Error {
+    let e = Error::blocked(rule, why);
+    let record = Record {
+        user: target.user.as_deref(),
+        cmd: command,
+        error: Some(&e),
+        ..Record::default()
+    };
+    audit::write(&loaded.config.defaults, &target.host, "exec", record);
+    e
 }
 
 impl Gate {
@@ -53,7 +69,7 @@ impl Gate {
     /// Nothing has reached the host yet.
     pub fn check(
         &self,
-        loaded: &Loaded,
+        loaded: &Arc<Loaded>,
         target: &Target,
         command: &str,
     ) -> Result<Option<Question>> {
@@ -64,15 +80,8 @@ impl Gate {
                 pattern_name,
                 pattern,
             } => {
-                let e = Error::blocked(&pattern_name, format!("it matches `{pattern}`"));
-                let record = Record {
-                    user: target.user.as_deref(),
-                    cmd: command,
-                    error: Some(&e),
-                    ..Record::default()
-                };
-                audit::write(&loaded.config.defaults, &target.host, "exec", record);
-                return Err(e);
+                let why = format!("it matches `{pattern}`");
+                return Err(blocked(loaded, target, command, &pattern_name, &why));
             }
         };
         let who = target.name();
@@ -88,7 +97,14 @@ impl Gate {
              Answer \"yes\" to run it.",
             shorten(command, SHOWN)
         );
-        Ok(Some(Question { key, text, rule }))
+        Ok(Some(Question {
+            key,
+            text,
+            rule,
+            loaded: Arc::clone(loaded),
+            target: target.clone(),
+            command: command.to_string(),
+        }))
     }
 
     /// The same command on the same host needs no other yes for a while. Only
@@ -120,14 +136,14 @@ mod tests {
     use crate::config::Config;
     use crate::guards::GuardCache;
 
-    fn loaded(ttl: &str) -> Loaded {
+    fn loaded(ttl: &str) -> Arc<Loaded> {
         let config: Config = toml::from_str(&format!(
             "[defaults]\naudit_log = false\nconfirm_ttl = \"{ttl}\"\n\
              [host.web]\naddr = \"web\"\nuser = \"root\"\nauth = \"agent\"\n"
         ))
         .unwrap();
         let guards = GuardCache::build(&config).unwrap();
-        Loaded { config, guards }
+        Arc::new(Loaded { config, guards })
     }
 
     fn web() -> Target {

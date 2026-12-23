@@ -713,14 +713,18 @@ impl ConfigFile {
         let now = self.stamps();
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         if state.seen.as_ref() != Some(&now) {
-            state.seen = Some(now);
             match Loaded::read(&self.path) {
                 Ok(loaded) => {
+                    state.seen = Some(now);
                     state.loaded = Some(Arc::new(loaded));
                     state.error = None;
                 }
                 Err(e) => {
-                    tracing::warn!(error = %e, "hosts.toml does not load");
+                    // Read again next time: it may only wait for a key file.
+                    state.seen = None;
+                    if state.error.as_ref().is_none_or(|old| old.text != e.text) {
+                        tracing::warn!(error = %e, "hosts.toml does not load");
+                    }
                     state.error = Some(e);
                 }
             }
@@ -1156,6 +1160,20 @@ mod tests {
             e.text.starts_with("unknown host 'c'") && e.text.contains("no longer loads"),
             "{e}"
         );
+    }
+
+    #[test]
+    fn a_file_that_waits_for_a_key_loads_once_it_is_there() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, key) = (dir.path().join("hosts.toml"), dir.path().join("key"));
+        let shown = key.display();
+        let host =
+            format!("[host.a]\naddr = \"a\"\nuser = \"me\"\nauth = \"key\"\nkey = '{shown}'\n");
+        std::fs::write(&path, host).unwrap();
+        let file = ConfigFile::new(path);
+        assert!(file.find(Some("a")).is_err());
+        std::fs::write(&key, "").unwrap();
+        assert_eq!(file.find(Some("a")).unwrap().1.host, "a");
     }
 
     /// `output` is from before 0.6.

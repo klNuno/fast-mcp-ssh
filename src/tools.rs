@@ -283,7 +283,14 @@ impl Tools {
                 run.await
             }
         };
-        let seen = log(entry, seen).map_err(|e| reply.cut_by(e))?;
+        entry.end(match &seen {
+            Ok(seen) => ending(seen),
+            Err(e) => Record {
+                error: Some(e),
+                ..Record::default()
+            },
+        });
+        let seen = seen.map_err(|e| reply.cut_by(e))?;
         reply.add(&seen.text());
         let ended = seen.end.exit.is_some();
         if !ended || seen.end.running {
@@ -313,10 +320,11 @@ impl Tools {
         status: &Status,
         reply: &mut Reply,
     ) -> Result<Arc<Remote>> {
-        let there = Remote::open(&self.client, loaded, target, call.cwd.as_deref()).await?;
+        let there = self.files_of(loaded, target, call.cwd.as_deref(), "put", &call.put);
+        let there = there.await?;
         let side = Side::Remote(Arc::clone(&there));
         for (from, to) in &call.put {
-            let what = format!("{from} -> {to}");
+            let what = copy_named(from, to);
             let entry = Entry::new(&loaded.config.defaults, target, "put", &what);
             let done = async {
                 let (other, from) = self.other_side(loaded, target, from).await?;
@@ -331,6 +339,24 @@ impl Tools {
             reply.add(&done?.line("sent"));
         }
         Ok(there)
+    }
+
+    /// The files of the host of a call. The copies to do are in the log even
+    /// if it has none to give.
+    async fn files_of(
+        &self,
+        loaded: &Loaded,
+        target: &Target,
+        cwd: Option<&str>,
+        tool: &str,
+        copies: &[(String, String)],
+    ) -> Result<Arc<Remote>> {
+        let all: Vec<_> = copies.iter().map(|(a, b)| copy_named(a, b)).collect();
+        let all = all.join(", ");
+        let entry = Entry::new(&loaded.config.defaults, target, tool, &all);
+        let opened = Remote::open(&self.client, loaded, target, cwd).await;
+        entry.step(&opened);
+        opened
     }
 
     /// The side of a copy that is not the host of the call: this machine, or
@@ -382,7 +408,7 @@ impl Tools {
         }
         let there = match there {
             Some(there) => there,
-            None => Remote::open(&self.client, loaded, target, cwd).await?,
+            None => self.files_of(loaded, target, cwd, "get", get).await?,
         };
         let side = Side::Remote(Arc::clone(&there));
         let mut errors = Vec::new();
@@ -392,7 +418,10 @@ impl Tools {
                 wanted.push((from.clone(), to.as_str()));
                 continue;
             }
-            match files::to_show(&there, from).await {
+            let entry = Entry::new(&loaded.config.defaults, target, "get", from);
+            let named = files::to_show(&there, from).await;
+            entry.step(&named);
+            match named {
                 Ok((files, more)) => {
                     wanted.extend(files.into_iter().map(|file| (file, "")));
                     if more > 0 {
@@ -404,11 +433,7 @@ impl Tools {
         }
         let several = get.len() > 1 || wanted.len() > 1;
         for (from, to) in &wanted {
-            let what = if to.is_empty() {
-                from.clone()
-            } else {
-                format!("{from} -> {to}")
-            };
+            let what = copy_named(from, to);
             let entry = Entry::new(&loaded.config.defaults, target, "get", &what);
             let mut bytes = 0;
             let done = if to.is_empty() {
@@ -481,18 +506,27 @@ impl Tools {
             status,
         };
         status.set(format!("waiting for {id}"));
-        let seen = exec::attach(&self.client, id, from, call.kill, wait).await?;
+        let (info, seen) = exec::attach(&self.client, id, from, call.kill, wait).await?;
         let mut reply = Reply::default();
         reply.add(&seen.text());
-        let Some(mut known) = known else {
-            return Ok(reply);
-        };
+        // One of another session, or whose end was given before.
+        let mut known = known.unwrap_or_else(|| Followed {
+            next: 0,
+            ended: info.told || (call.from.is_some() && info.end.exit.is_some()),
+            target: info.target(),
+            cmd: info.cmd,
+            cwd: None,
+            get: Vec::new(),
+        });
         known.next = known.next.max(seen.next());
         let running = seen.end.running;
-        if seen.end.exit.is_some() && !known.ended {
+        let ends = seen.end.exit.is_some() && !known.ended;
+        if ends || call.kill {
+            let tool = if call.kill { "kill" } else { "job" };
+            Entry::new(defaults, &known.target, tool, &known.cmd).end(ending(&seen));
+        }
+        if ends {
             known.ended = true;
-            let entry = Entry::new(defaults, &known.target, "job", &known.cmd);
-            let _ = log(entry, Ok(seen));
             let back = Back {
                 loaded: &loaded,
                 target: &known.target,
@@ -566,24 +600,25 @@ impl ExecCall {
     }
 }
 
-/// Writes how a command ended, and gives it back.
-fn log(entry: Entry<'_>, seen: Result<Seen>) -> Result<Seen> {
-    entry.end(match &seen {
-        Ok(seen) => Record {
-            exit_code: match seen.end.exit {
-                Some(Exit::Code(code)) => Some(code),
-                _ => None,
-            },
-            took: Some(Duration::from_millis(seen.end.ms)),
-            bytes_out: Some(seen.end.total),
-            ..Record::default()
+/// How a command stands, for the log.
+pub fn ending(seen: &Seen) -> Record<'static> {
+    Record {
+        exit_code: match seen.end.exit {
+            Some(Exit::Code(code)) => Some(code),
+            _ => None,
         },
-        Err(e) => Record {
-            error: Some(e),
-            ..Record::default()
-        },
-    });
-    seen
+        took: Some(Duration::from_millis(seen.end.ms)),
+        bytes_out: Some(seen.end.total),
+        ..Record::default()
+    }
+}
+
+/// A copy, for the log. What is only shown goes nowhere.
+fn copy_named(from: &str, to: &str) -> String {
+    match to {
+        "" => from.to_string(),
+        to => format!("{from} -> {to}"),
+    }
 }
 
 /// `k3f9 on web, running for 2 min 3 s: make all`
@@ -857,6 +892,7 @@ mod tests {
                 total: 0,
                 ms: 123_000,
             },
+            told: false,
         };
         assert_eq!(
             describe(&job),

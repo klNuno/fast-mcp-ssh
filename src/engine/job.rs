@@ -77,8 +77,20 @@ pub enum Left {
 
 /// Where the client's stdin goes, and what comes back when the host took it.
 pub struct Stdin {
-    to_host: Option<mpsc::UnboundedSender<Bytes>>,
+    to_host: Option<ToHost>,
     taken: mpsc::UnboundedReceiver<u32>,
+}
+
+type ToHost = mpsc::UnboundedSender<Bytes>;
+
+impl Stdin {
+    /// For a client that has nothing to send any more.
+    fn none() -> Self {
+        Self {
+            to_host: None,
+            taken: mpsc::unbounded_channel().1,
+        }
+    }
 }
 
 impl Job {
@@ -121,12 +133,14 @@ impl Job {
     }
 
     pub fn info(&self) -> JobInfo {
+        let state = self.state();
         JobInfo {
             id: self.id.clone(),
             host: self.request.host.clone(),
             user: self.request.user.clone(),
             cmd: self.request.cmd.clone(),
-            end: self.end(&self.state()),
+            end: self.end(&state),
+            told: state.told,
         }
     }
 
@@ -276,6 +290,16 @@ pub enum Sink {
     Client(mpsc::Sender<Event>),
 }
 
+impl Sink {
+    /// Ends once nobody takes what goes there.
+    async fn deserted(&self) {
+        match self {
+            Sink::Log => pending().await,
+            Sink::Client(client) => client.closed().await,
+        }
+    }
+}
+
 /// Reads the channel until the command is over, whoever listens.
 /// `tells_group` is the one of [`remote::Sent`].
 pub async fn run(
@@ -301,6 +325,8 @@ pub async fn run(
                 }
                 break Exit::Killed;
             }
+            // What holds the output open is a process it left behind.
+            () = sink.deserted(), if job.has_exited() => break Exit::Unknown,
             message = read.wait() => message,
         };
         match message {
@@ -413,18 +439,14 @@ impl Job {
     }
 
     /// Does what a client asks. `Some` when it leaves.
-    fn obey(&self, order: io::Result<Option<Order>>, stdin: Option<&mut Stdin>) -> Option<Left> {
+    fn obey(&self, order: io::Result<Option<Order>>, to_host: &mut Option<ToHost>) -> Option<Left> {
         match order {
             Ok(Some(Order::Stdin(bytes))) => {
-                if let Some(to_host) = stdin.and_then(|s| s.to_host.as_ref()) {
+                if let Some(to_host) = to_host {
                     let _ = to_host.send(bytes);
                 }
             }
-            Ok(Some(Order::StdinEnd)) => {
-                if let Some(stdin) = stdin {
-                    stdin.to_host = None;
-                }
-            }
+            Ok(Some(Order::StdinEnd)) => *to_host = None,
             Ok(Some(Order::Kill)) => self.stop(),
             Ok(Some(Order::Detach)) => return Some(Left::Detached),
             Ok(None) | Err(_) => return Some(Left::Gone),
@@ -433,10 +455,14 @@ impl Job {
     }
 
     /// Sends a client the output from position `from`, then the end.
-    pub async fn follow(&self, mut from: u64, stream: impl Io, mut stdin: Option<Stdin>) -> Left {
+    pub async fn follow(&self, mut from: u64, stream: impl Io, stdin: Option<Stdin>) -> Left {
         let (r, w) = tokio::io::split(stream);
         let mut reader = FrameReader::new(r);
         let mut frames = Frames::new(w);
+        let Stdin {
+            mut to_host,
+            mut taken,
+        } = stdin.unwrap_or_else(Stdin::none);
         let mut ended = false;
         loop {
             // Registered before looking, or a change in between would go
@@ -456,7 +482,7 @@ impl Job {
             let order = tokio::select! {
                 () = changed, if !ended => continue,
                 () = sleep_until(again_at.unwrap_or(self.started)), if again_at.is_some() => continue,
-                Some(taken) = taken(stdin.as_mut()) => {
+                Some(taken) = taken.recv() => {
                     let told = frames.event(&Event::Taken(taken)).await;
                     if told.is_err() || frames.flush().await.is_err() {
                         return Left::Gone;
@@ -465,7 +491,7 @@ impl Job {
                 }
                 order = reader.order() => order,
             };
-            match self.obey(order, stdin.as_mut()) {
+            match self.obey(order, &mut to_host) {
                 None => {}
                 Some(Left::Detached) if !ended => {
                     let _ = self.send_rest(from, &mut frames).await;
@@ -530,49 +556,49 @@ impl Job {
         &self,
         mut output: mpsc::Receiver<Event>,
         stream: impl Io,
-        mut stdin: Stdin,
+        stdin: Stdin,
     ) -> Left {
         let (r, w) = tokio::io::split(stream);
-        let mut reader = FrameReader::new(r);
-        let mut frames = Frames::new(w);
-        loop {
-            let sent = tokio::select! {
-                biased;
-                event = output.recv() => match event {
-                    Some(event) => {
-                        let mut sent = frames.event(&event).await;
-                        if sent.is_ok() && output.is_empty() {
-                            sent = frames.flush().await;
-                        }
-                        sent
-                    }
-                    None => {
-                        self.over().await;
-                        break;
-                    }
-                },
-                Some(taken) = taken(Some(&mut stdin)) => {
-                    match frames.event(&Event::Taken(taken)).await {
-                        Ok(()) => frames.flush().await,
-                        e => e,
-                    }
+        let (mut reader, mut frames) = (FrameReader::new(r), Frames::new(w));
+        let Stdin {
+            mut to_host,
+            mut taken,
+        } = stdin;
+        // Apart from the output: a client is heard even while it leaves what
+        // it is sent unread.
+        let listening = async {
+            loop {
+                let order = reader.order().await;
+                if let Some(left) = self.obey(order, &mut to_host) {
+                    return left;
                 }
-                order = reader.order() => match self.obey(order, Some(&mut stdin)) {
-                    Some(left) => return left,
-                    None => Ok(()),
-                },
-            };
-            if sent.is_err() {
-                return Left::Gone;
             }
-        }
-        let end = self.end(&self.state());
-        match frames.event(&Event::End(end)).await {
-            Ok(()) => {
-                let _ = frames.flush().await;
-                Left::Done
+        };
+        let sending = async {
+            loop {
+                let event = tokio::select! {
+                    event = output.recv() => match event {
+                        Some(event) => event,
+                        None => break,
+                    },
+                    Some(taken) = taken.recv() => Event::Taken(taken),
+                };
+                frames.event(&event).await?;
+                if output.is_empty() {
+                    frames.flush().await?;
+                }
             }
-            Err(_) => Left::Gone,
+            self.over().await;
+            let end = self.end(&self.state());
+            frames.event(&Event::End(end)).await?;
+            frames.flush().await
+        };
+        tokio::select! {
+            left = listening => left,
+            sent = sending => match sent {
+                Ok(()) => Left::Done,
+                Err(_) => Left::Gone,
+            },
         }
     }
 }
@@ -583,13 +609,6 @@ enum Sent {
     /// All there is, until something changes or this moment.
     All(Option<Instant>),
     End,
-}
-
-async fn taken(stdin: Option<&mut Stdin>) -> Option<u32> {
-    match stdin {
-        Some(stdin) => stdin.taken.recv().await,
-        None => pending().await,
-    }
 }
 
 #[cfg(test)]
@@ -660,6 +679,26 @@ mod tests {
         let (a, b) = tokio::io::duplex(1024);
         drop(a);
         assert_eq!(job.follow(0, b, None).await, Left::Gone);
+    }
+
+    #[tokio::test]
+    async fn a_client_is_heard_while_it_leaves_all_unread() {
+        let job = job(1 << 20);
+        let (output, events) = mpsc::channel(4);
+        let (a, b) = tokio::io::duplex(64);
+        let follower = {
+            let job = Arc::clone(&job);
+            tokio::spawn(async move { job.follow_raw(events, b, Stdin::none()).await })
+        };
+        let long = Event::Stdout(vec![0; 10_000].into());
+        output.send(long).await.unwrap();
+        let (r, w) = tokio::io::split(a);
+        let mut orders = Frames::new(w);
+        orders.order(&Order::Kill).await.unwrap();
+        let stopped = tokio::time::timeout(Duration::from_secs(5), job.stop.cancelled());
+        stopped.await.unwrap();
+        drop((r, orders));
+        assert_eq!(follower.await.unwrap(), Left::Gone);
     }
 
     #[tokio::test]

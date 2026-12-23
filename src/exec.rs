@@ -11,7 +11,7 @@ use tokio::time::{Instant, sleep_until};
 
 use crate::client::{Client, Stream};
 use crate::engine::proto::{
-    End, Event, Exec, Exit, FrameReader, Frames, Order, Request, STDIN_WINDOW,
+    End, Event, Exec, Exit, FrameReader, Frames, JobInfo, Order, Request, STDIN_WINDOW,
 };
 use crate::error::{Error, Result};
 use crate::output::{Kept, duration, size};
@@ -92,19 +92,24 @@ pub async fn run(
 }
 
 /// Goes back to a job, from a position in its output, and stops it if asked.
+/// Also says what it was before that.
 pub async fn attach(
     client: &Client,
     job: &str,
     from: u64,
     stop: bool,
     wait: Wait<'_>,
-) -> Result<Seen> {
-    let (ready, stream) = client.attach(job, from).await?;
+) -> Result<(JobInfo, Seen)> {
+    let (mut ready, stream) = client.attach(job, from).await?;
+    let Some(info) = ready.jobs.pop() else {
+        return Err(Error::lost("the SSH service does not say which job it is"));
+    };
     let mut talk = Talk::new(stream);
     if stop {
         talk.orders.order(&Order::Kill).await.map_err(gone)?;
     }
-    talk.follow(ready.job, from, Bytes::new(), wait).await
+    let seen = talk.follow(ready.job, from, Bytes::new(), wait).await?;
+    Ok((info, seen))
 }
 
 struct Talk {
@@ -129,7 +134,7 @@ impl Talk {
         mut stdin: Bytes,
         wait: Wait<'_>,
     ) -> Result<Seen> {
-        let deadline = Instant::now() + wait.limit;
+        let mut deadline = Instant::now() + wait.limit;
         let Self {
             mut events,
             mut orders,
@@ -173,6 +178,10 @@ impl Talk {
                 Some(Event::Text(text)) => {
                     wait.status.line(&text);
                     kept.push(&text);
+                    if wait.part == Part::First && kept.is_cut() {
+                        // All that was asked for is there.
+                        deadline = Instant::now();
+                    }
                 }
                 Some(Event::Skipped(n)) if kept.total() == 0 => {
                     lost += n;
@@ -213,7 +222,8 @@ fn gone(e: std::io::Error) -> Error {
 impl Seen {
     /// Where to go on from, to see only what is new.
     pub fn next(&self) -> u64 {
-        self.from + self.kept.total()
+        // It can have been asked for from beyond its end.
+        (self.from + self.kept.total()).min(self.end.total)
     }
 
     /// The output, and a last line in brackets when there is something to say
@@ -394,6 +404,14 @@ mod tests {
             text.starts_with("0\n1\n") && text.ends_with("98\n99"),
             "{text}"
         );
+    }
+
+    #[test]
+    fn what_was_asked_from_beyond_the_end_goes_on_from_the_end() {
+        let mut s = seen("", Some(Exit::Code(0)), 50);
+        s.end.total = 40;
+        s.from = 900;
+        assert_eq!(s.next(), 40);
     }
 
     #[test]

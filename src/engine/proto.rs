@@ -11,6 +11,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufWriter};
 
+use crate::config::Target;
 use crate::error::Error;
 use crate::remote::Os;
 
@@ -95,6 +96,17 @@ pub struct JobInfo {
     pub user: Option<String>,
     pub cmd: String,
     pub end: End,
+    /// Someone has got its end.
+    pub told: bool,
+}
+
+impl JobInfo {
+    pub fn target(&self) -> Target {
+        Target {
+            host: self.host.clone(),
+            user: self.user.clone(),
+        }
+    }
 }
 
 /// How a command ended.

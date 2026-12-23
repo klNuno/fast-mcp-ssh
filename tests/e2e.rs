@@ -120,6 +120,13 @@ impl Host {
         std::fs::read_to_string(self.path("sshd.log")).unwrap_or_default()
     }
 
+    /// What the audit log says of a tool.
+    fn audit(&self, tool: &str) -> Vec<Value> {
+        let text = std::fs::read_to_string(self.path("home/audit.log")).unwrap_or_default();
+        let lines = text.lines().map(|line| serde_json::from_str(line).unwrap());
+        lines.filter(|line: &Value| line["tool"] == tool).collect()
+    }
+
     fn logins(&self) -> usize {
         self.log().matches("Accepted publickey").count()
     }
@@ -649,6 +656,10 @@ fn a_long_command_becomes_a_job() {
     assert_eq!(said, "start\nwait...ok\n[exit 4]");
     let said = mcp.error("job", json!({ "id": "none" }));
     assert!(said.starts_with("no job 'none'"), "{said}");
+    // The log has its end, once.
+    let ends = host.audit("job");
+    assert_eq!(ends.len(), 1, "{ends:?}");
+    assert_eq!(ends[0]["exit_code"], 4);
 }
 
 #[test]
@@ -679,6 +690,9 @@ fn a_job_can_be_stopped_with_all_it_started() {
     let said = mcp.ok("exec", deaf);
     let said = mcp.ok("job", json!({ "id": job_id(&said), "kill": true }));
     assert!(said.contains("[killed by SIGKILL"), "{said}");
+    let kills = host.audit("kill");
+    assert_eq!(kills.len(), 2, "{kills:?}");
+    assert!(kills[0]["cmd"].as_str().unwrap().starts_with("sleep 100 &"));
 }
 
 #[test]
@@ -737,6 +751,14 @@ fn a_long_output_can_be_read_in_parts() {
         "{more}"
     );
     assert!(more.contains("[... "), "{more}");
+
+    // One that still runs does not hold a part that is there.
+    let call = json!({ "host": "box", "cmd": "seq 1 5000; sleep 5", "timeout": 0.5 });
+    let id = job_id(&mcp.ok("exec", call));
+    let start = Instant::now();
+    let said = mcp.ok("job", json!({ "id": id, "from": 0 }));
+    assert!(start.elapsed() < Duration::from_secs(3), "{said}");
+    assert!(said.starts_with("1\n2\n"), "{said}");
 }
 
 #[test]
@@ -958,6 +980,11 @@ fn a_host_without_sftp_says_so() {
     );
     assert!(said.ends_with("[the command did not run]"), "{said}");
     assert!(start.elapsed() < Duration::from_secs(5));
+    let puts = host.audit("put");
+    assert_eq!(puts.len(), 1, "{puts:?}");
+    assert_eq!(puts[0]["cmd"], format!("a -> {}", host.text("b")));
+    let why = puts[0]["error"].as_str().unwrap();
+    assert!(why.contains("no SFTP server"), "{why}");
     assert_eq!(mcp.sh("echo on"), "on");
 }
 
@@ -998,12 +1025,13 @@ fn guards_speak_before_the_host() {
     assert!(said.contains("needs a yes from the user"), "{said}");
     let said = mcp.error("exec", json!({ "host": "bx", "cmd": "true" }));
     assert_eq!(said, "unknown host 'bx'. Hosts: box, twin");
-    let audit = std::fs::read_to_string(host.path("home/audit.log")).unwrap();
-    assert!(audit.contains(&format!("\"cmd\":\"{harm}\"")), "{audit}");
-    let line = audit.lines().find(|l| l.contains("\"cmd\":\"cat\""));
-    let line: Value = serde_json::from_str(line.unwrap()).unwrap();
+    // All of it is in the log, also what did not run.
+    let audit = host.audit("exec");
+    let line = |cmd: &str| audit.iter().find(|line| line["cmd"] == cmd).unwrap();
+    assert!(line(harm)["blocked"].is_string());
+    assert!(line("systemctl stop nothing")["blocked"].is_string());
     assert_eq!(
-        (&line["cwd"], &line["bytes_in"]),
+        (&line("cat")["cwd"], &line("cat")["bytes_in"]),
         (&json!("/"), &json!(harm.len()))
     );
 }
@@ -1091,6 +1119,11 @@ fn a_port_leads_through_the_host() {
     assert!(banner.starts_with("SSH-2.0-"), "{banner}");
     let said = mcp.error("forward", json!({ "host": "box", "to": "127.0.0.1:1" }));
     assert!(said.contains("127.0.0.1:1"), "{said}");
+    let done = host.cli(&["forward", "box", "127.0.0.1:1"], b"");
+    assert!(!done.status.success());
+    let forwards = host.audit("forward");
+    assert_eq!(forwards.len(), 3, "{forwards:?}");
+    assert!(forwards[2]["error"].is_string(), "{forwards:?}");
 }
 
 #[test]
@@ -1276,6 +1309,30 @@ fn one_that_does_not_read_holds_nobody_up() {
 }
 
 #[test]
+fn a_script_that_dies_gives_its_place_back() {
+    let Some(host) = Host::start("") else { return };
+    let _hub = Hub::start(&host);
+    let mut child = host
+        .program()
+        .args(["exec", "box", "sleep 100 & echo $!"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut pid = String::new();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    stdout.read_line(&mut pid).unwrap();
+    let hosts = || String::from_utf8(host.cli(&["hosts"], b"").stdout).unwrap();
+    assert!(hosts().contains("1 in use"), "{}", hosts());
+    child.kill().unwrap();
+    child.wait().unwrap();
+    wait_until("its place is free", || hosts().contains(" 0 in use"));
+    // As with ssh, what the command left in the background goes on.
+    assert!(is_alive(&pid));
+    let _ = Command::new("kill").arg(pid.trim()).status();
+}
+
+#[test]
 fn sessions_share_the_service() {
     let Some(host) = Host::start("") else { return };
     let mut hub = Hub::start(&host);
@@ -1297,6 +1354,9 @@ fn sessions_share_the_service() {
     let listed = second.ok("job", json!({}));
     assert!(listed.starts_with(&id), "{listed}");
     assert_eq!(second.ok("job", json!({ "id": id })), "a\nb");
+    assert_eq!(second.ok("job", json!({ "id": id })), "a\nb");
+    let ends = host.audit("job");
+    assert_eq!(ends.len(), 1, "{ends:?}");
 
     let done = host.cli(&["exec", "box", "cat"], b"through");
     assert_eq!(done.stdout, b"through");
@@ -1313,9 +1373,21 @@ fn sessions_share_the_service() {
     let done = host.cli(&["--config", &other, "hub"], b"");
     assert!(!done.status.success());
 
+    // One that is stuck is left aside.
+    let signal = |name: &str| {
+        let pid = hub.0.id().to_string();
+        let sent = Command::new("kill").args([name, &pid]).status();
+        assert!(sent.unwrap().success());
+    };
+    signal("-STOP");
+    let start = Instant::now();
+    let done = host.cli(&["exec", "box", "echo alone"], b"");
+    assert_eq!(done.stdout, b"alone\n");
+    assert!(start.elapsed() < Duration::from_secs(4));
+    signal("-CONT");
+
     // Its end is clean, and sessions go on without it.
-    let pid = hub.0.id().to_string();
-    assert!(Command::new("kill").arg(&pid).status().unwrap().success());
+    signal("-TERM");
     assert!(hub.0.wait().unwrap().success());
     assert!(!socket.exists());
     assert_eq!(second.sh("echo alone"), "alone");

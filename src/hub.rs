@@ -23,13 +23,20 @@ mod unix {
     use std::os::unix::fs::PermissionsExt;
     use std::time::Duration;
 
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{UnixListener, UnixStream};
     use tokio::signal::unix::{SignalKind, signal};
+    use tokio::time::timeout;
 
     use super::{Arc, ConfigFile, Path, PathBuf, Result, Stream};
     use crate::config::{config_dir, default_config_path};
     use crate::engine::{Engine, proto};
     use crate::error::Error;
+
+    /// The service speaks first. A caller leaves one that is stuck aside,
+    /// before it has asked it for anything.
+    const HELLO: u8 = b'+';
+    const HELLO_LIMIT: Duration = Duration::from_secs(2);
 
     /// `None` for another `hosts.toml` than that of the user. The version of
     /// the protocol is in the name: during an update, old clients and the new
@@ -41,8 +48,11 @@ mod unix {
     }
 
     pub async fn connect(socket: &Path) -> Option<Stream> {
-        let stream = UnixStream::connect(socket).await.ok()?;
-        Some(Box::new(stream))
+        let mut stream = UnixStream::connect(socket).await.ok()?;
+        match timeout(HELLO_LIMIT, stream.read_u8()).await {
+            Ok(Ok(HELLO)) => Some(Box::new(stream)),
+            _ => None,
+        }
     }
 
     /// Serves until SIGTERM or Ctrl-C.
@@ -72,8 +82,13 @@ mod unix {
         loop {
             tokio::select! {
                 accepted = listener.accept() => match accepted {
-                    Ok((stream, _)) => {
-                        tokio::spawn(Arc::clone(&engine).serve(stream));
+                    Ok((mut stream, _)) => {
+                        let engine = Arc::clone(&engine);
+                        tokio::spawn(async move {
+                            if stream.write_u8(HELLO).await.is_ok() {
+                                let _ = engine.serve(stream).await;
+                            }
+                        });
                     }
                     Err(e) => {
                         tracing::warn!(error = %e, "accept");

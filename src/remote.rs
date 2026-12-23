@@ -10,6 +10,7 @@ use bytes::{Buf, Bytes};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{Error, Result};
+use crate::output::size;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -42,6 +43,9 @@ pub struct Sent {
 
 /// `cmd.exe` refuses longer command lines.
 const CMD_EXE_MAX: usize = 8191;
+/// So does Linux for one argument, and the login shell gets the line as one.
+/// Twice that would cost the connection.
+const LINE_MAX: usize = 128 * 1024;
 
 /// Shells that take a script as `-c 'text'`, which leaves stdin free.
 const SH_FAMILY: &[&str] = &["sh", "bash", "zsh", "dash", "ksh", "ash", "fish"];
@@ -89,6 +93,30 @@ impl<'a> Command<'a> {
         text + self.cmd
     }
 
+    /// The shell without the `-c` that people write out of habit: where the
+    /// command goes is decided here.
+    fn shell(&self) -> Option<&'a str> {
+        let shell = self.shell?.trim();
+        let last = shell.rsplit(char::is_whitespace).next()?;
+        let is_word = ["-c", "/c", "-command"]
+            .iter()
+            .any(|habit| last.eq_ignore_ascii_case(habit));
+        // As in `bash -lc`.
+        let is_letter = last.starts_with('-')
+            && last.ends_with('c')
+            && last[1..].bytes().all(|b| b.is_ascii_alphabetic())
+            && shell
+                .split_whitespace()
+                .any(|word| SH_FAMILY.contains(&program(word)));
+        let habit = match (is_word, is_letter) {
+            (true, _) => last.len(),
+            (_, true) => 1,
+            _ => 0,
+        };
+        let shell = shell[..shell.len() - habit].trim_end();
+        (!shell.is_empty()).then_some(shell)
+    }
+
     /// Whether a shell reads what comes on stdin, as with `bash -s`: it is
     /// then a command like any other.
     pub fn feeds_a_shell(&self) -> bool {
@@ -99,8 +127,19 @@ impl<'a> Command<'a> {
         // Those that run `cmd` themselves leave stdin to it.
         let shell = self.shell.filter(|shell| !is_shell(shell)).unwrap_or("");
         let apart = |c: char| c.is_whitespace() || "|;&()<>`'\"".contains(c);
-        let mut words = shell.split(apart).chain(self.cmd.split(apart));
-        words.any(|word| is_shell(word) || matches!(program(word), "ssh" | "su"))
+        let words = shell.split(apart).chain(self.cmd.split(apart));
+        // `sudo -i` and `sudo -u bob -s` open one too.
+        let (mut to_sudo, mut before) = (false, "");
+        words.filter(|word| !word.is_empty()).any(|word| {
+            let before = std::mem::replace(&mut before, word);
+            to_sudo &= word.starts_with('-') || wants_a_value(before);
+            if to_sudo && opens_a_shell(word) {
+                return true;
+            }
+            let name = program(word);
+            to_sudo |= matches!(name, "sudo" | "doas");
+            is_shell(word) || matches!(name, "csh" | "tcsh" | "ssh" | "su")
+        })
     }
 
     /// `signals` is false for a host that does not pass them on.
@@ -109,14 +148,14 @@ impl<'a> Command<'a> {
             return Err(Error::usage("a command or a folder cannot hold a NUL byte"));
         }
         match os {
-            Os::Posix => Ok(self.posix(login, signals)),
+            Os::Posix => self.posix(login, signals),
             Os::Windows => self.windows(login),
         }
     }
 
-    fn posix(&self, login: &str, signals: bool) -> Sent {
+    fn posix(&self, login: &str, signals: bool) -> Result<Sent> {
         let mut script = Vec::new();
-        let mut line = match self.shell {
+        let mut line = match self.shell() {
             None => self.cmd.to_string(),
             Some(shell) if SH_FAMILY.contains(&program(shell)) => {
                 format!("{shell} -c {}", quote(self.cmd))
@@ -138,11 +177,19 @@ impl<'a> Command<'a> {
         if tells_group {
             line = format!("exec sh -c {} sh {}", quote(TELL_GROUP), quote(&line));
         }
-        Sent {
+        if line.len() >= LINE_MAX {
+            return Err(Error::usage(format!(
+                "a host takes a command of {} at most, and this one is sent as {}: run `bash -s` \
+                 with it as `stdin`, or `put` it there as a file and run that",
+                size(LINE_MAX as u64),
+                size(line.len() as u64)
+            )));
+        }
+        Ok(Sent {
             line,
             script,
             tells_group,
-        }
+        })
     }
 
     fn windows(&self, login: &str) -> Result<Sent> {
@@ -154,9 +201,10 @@ impl<'a> Command<'a> {
         }
         // cmd.exe stops at the first line, so several lines can only be meant
         // for PowerShell.
-        let several = self.cmd.trim().contains('\n');
+        let cmd = self.cmd.trim();
+        let several = cmd.contains('\n');
         let shell = self
-            .shell
+            .shell()
             .unwrap_or(if several { "powershell" } else { "" });
         let cd = |rest: &str| match self.cwd {
             // After `&&`, only the first command of the line would wait for it.
@@ -164,7 +212,17 @@ impl<'a> Command<'a> {
             None => rest.to_string(),
         };
         let sent = match program(shell) {
-            "" | "cmd" => (cd(self.cmd.trim()), Vec::new()),
+            "cmd" if several => {
+                return Err(Error::usage(
+                    "cmd.exe reads one line: join them with `&`, or leave `shell` out to run \
+                     them in PowerShell",
+                ));
+            }
+            "cmd" if shell.contains(char::is_whitespace) => {
+                let line = format!("{shell} /s /c ^\"{}^\"", through_cmd(cmd));
+                (cd(&line), Vec::new())
+            }
+            "" | "cmd" => (cd(cmd), Vec::new()),
             "powershell" | "pwsh" => (format!("{shell} {POWERSHELL_ARGS}"), self.powershell()),
             _ => (cd(shell), lines_of(self.cmd)),
         };
@@ -277,6 +335,42 @@ fn program(shell: &str) -> &str {
         .unwrap_or(name)
 }
 
+/// Options of `sudo` and `doas` that come with a value.
+const WITH_VALUE: [char; 13] = [
+    'C', 'D', 'R', 'T', 'U', 'a', 'c', 'g', 'h', 'p', 'r', 't', 'u',
+];
+
+/// Whether an option of theirs asks for a shell, as in `-iu bob`.
+fn opens_a_shell(option: &str) -> bool {
+    match option.strip_prefix("--") {
+        Some(name) => matches!(name, "login" | "shell"),
+        None => {
+            let flags = option.split(WITH_VALUE).next().unwrap_or_default();
+            flags.starts_with('-') && flags.contains(['i', 's'])
+        }
+    }
+}
+
+/// Whether the next word belongs to it, as in `-Eu bob`.
+fn wants_a_value(option: &str) -> bool {
+    match option.strip_prefix("--") {
+        Some(name) => matches!(name, "user" | "group"),
+        None => option.starts_with('-') && option.find(WITH_VALUE) == Some(option.len() - 1),
+    }
+}
+
+/// A line for a `cmd.exe` started by another, which reads it first.
+fn through_cmd(line: &str) -> String {
+    let mut escaped = String::with_capacity(line.len());
+    for c in line.chars() {
+        if "^&|<>()\"".contains(c) {
+            escaped.push('^');
+        }
+        escaped.push(c);
+    }
+    escaped
+}
+
 fn lines_of(cmd: &str) -> Vec<u8> {
     let mut script = cmd.as_bytes().to_vec();
     if !cmd.ends_with('\n') {
@@ -370,6 +464,50 @@ mod tests {
     }
 
     #[test]
+    fn the_dash_c_of_habit_is_left_out() {
+        let build = |os, shell: &str, text: &str| {
+            let sent = Command {
+                shell: Some(shell),
+                ..cmd(text)
+            }
+            .build(os, "me", true);
+            let sent = sent.unwrap_or_else(|e| panic!("{shell}: {e}"));
+            (sent.line, String::from_utf8(sent.script).unwrap())
+        };
+        for (shell, line, script) in [
+            ("bash -c", "bash -c 'id'", ""),
+            ("bash -lc", "bash -l -c 'id'", ""),
+            ("-c", "id", ""),
+            ("docker exec -i web sh -c", "docker exec -i web sh", "id\n"),
+            (
+                "docker exec -i web bash -lc",
+                "docker exec -i web bash -l",
+                "id\n",
+            ),
+            ("psql app -c", "psql app", "id\n"),
+            ("run -sync", "run -sync", "id\n"),
+        ] {
+            let sent = build(Os::Posix, shell, "id");
+            assert_eq!(sent, (line.to_string(), script.to_string()), "{shell}");
+        }
+        assert_eq!(build(Os::Windows, "cmd /c", "dir").0, "dir");
+        assert_eq!(
+            build(Os::Windows, "powershell -Command", "dir").0,
+            build(Os::Windows, "powershell", "dir").0
+        );
+    }
+
+    #[test]
+    fn a_line_too_long_for_a_host_is_not_sent() {
+        let long = format!("echo {}", "x".repeat(200_000));
+        let e = cmd(&long).build(Os::Posix, "me", true).unwrap_err();
+        assert!(e.text.contains("`bash -s` with it as `stdin`"), "{e}");
+        let mut c = cmd(&long);
+        c.shell = Some("python3");
+        assert!(c.build(Os::Posix, "me", true).is_ok());
+    }
+
+    #[test]
     fn the_login_user_needs_no_switch() {
         let mut c = cmd("id");
         c.user = Some("root");
@@ -426,6 +564,20 @@ mod tests {
         let mut c = cmd(&long);
         c.shell = Some("powershell");
         assert!(c.build(Os::Windows, "me", true).is_ok());
+        let mut c = cmd("cd x\ndir");
+        c.shell = Some("cmd");
+        assert!(c.build(Os::Windows, "me", true).is_err());
+    }
+
+    #[test]
+    fn cmd_exe_gets_its_options() {
+        let mut c = cmd(r#"set X=5& echo "!X! & 1" & dir"#);
+        c.shell = Some("cmd /v:on");
+        let sent = c.build(Os::Windows, "me", true).unwrap();
+        assert_eq!(
+            sent.line,
+            r#"cmd /v:on /s /c ^"set X=5^& echo ^"!X! ^& 1^" ^& dir^""#
+        );
     }
 
     #[test]
@@ -434,9 +586,17 @@ mod tests {
             (None, "bash -s", true),
             (None, "cd /x && sudo /bin/sh", true),
             (None, "ssh web", true),
+            (None, "sudo -i", true),
+            (None, "sudo -u bob -s", true),
+            (None, "sudo -Eu bob -H --login", true),
+            (None, "doas -s", true),
+            (None, "sudo tee -i x", false),
+            (None, "sudo -u sis tee x", false),
+            (None, "tcsh", true),
             (None, "cat > run.sh", false),
             (None, "sort | uniq -c", false),
             (Some("bash"), "cat > x", false),
+            (Some("bash -c"), "cat > x", false),
             (Some("bash"), "cat | sh", true),
             (Some("PowerShell"), "$input", false),
             (Some("docker exec -i web sh"), "id", true),

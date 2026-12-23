@@ -47,7 +47,7 @@ struct Line<'a> {
     tool: &'a str,
     cmd: Cow<'a, str>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    cwd: Option<&'a str>,
+    cwd: Option<Cow<'a, str>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     shell: Option<Cow<'a, str>>,
     exit_code: Option<i32>,
@@ -104,6 +104,18 @@ impl<'a> Entry<'a> {
         self.close(rec);
     }
 
+    /// The same for a first step: what follows has its own line, unless
+    /// nothing does.
+    pub fn step<T>(mut self, done: &Result<T, Error>) {
+        self.open = false;
+        if let Err(e) = done {
+            self.close(Record {
+                error: Some(e),
+                ..Record::default()
+            });
+        }
+    }
+
     fn close(&mut self, rec: Record<'_>) {
         self.open = false;
         let rec = Record {
@@ -145,7 +157,7 @@ pub fn write(cfg: &Defaults, host: &str, tool: &str, rec: Record<'_>) {
         user: rec.user,
         tool,
         cmd: scrub(shorten(rec.cmd, MAX_CMD)),
-        cwd: rec.cwd,
+        cwd: rec.cwd.map(|cwd| scrub(Cow::Borrowed(cwd))),
         shell: rec.shell.map(|shell| scrub(Cow::Borrowed(shell))),
         exit_code: rec.exit_code,
         duration_ms: rec.took.map(|d| d.as_millis()),
@@ -242,7 +254,10 @@ fn scrub(text: Cow<'_, str>) -> Cow<'_, str> {
     let re = RE.get_or_init(|| {
         // A value: quoted, or up to the next blank.
         let value = r#"('[^']*' | "[^"]*" | [^\s'"|;&]+)"#;
-        let name = "(?:password|passwd|_pwd|token|secret|api[-_]?key)";
+        let name = "(?:password|passwd|_pwd|passphrase|token|secret \
+                    |(?:api|access|private|secret)[-_]?key)";
+        // Around a name or a value in JSON, itself in quotes or not.
+        let quotes = r#"[\\"']*"#;
         // One group in each case: what to hide.
         Regex::new(&format!(
             r#"(?ix)
@@ -252,10 +267,10 @@ fn scrub(text: Cow<'_, str>) -> Cow<'_, str> {
             | \bsshpass\s+ -p\s* {value}
             | \bcurl\b [^|;&\n]*? \s (?: -[a-z]*u | --(?:proxy-)?user[=\s] ) \s* {value}
             | --[a-z-]*{name} [=\s]\s* {value}
-            | {name} ["']? \s*[=:]\s* {value}
-            | Authorization:\s* ([^'"\n]+)
+            | {name} {quotes} \s*[=:]\s* \\* {value}
+            | Authorization {quotes} \s*[=:]\s* {quotes} ([^'"\n]+)
             | Bearer\s+ ([^\s'"]+)
-            | (?:AWS|GCP|AZURE|GITHUB|GITLAB|VAULT|STRIPE|TWILIO|SLACK|HF)_[a-z0-9_]*(?:KEY|PASS) \s*=\s* {value}
+            | (?-i: \b (?:[A-Z][A-Z0-9_]*_KEY(?:_BASE)? | (?:[A-Z][A-Z0-9_]*_)?PASS) ) = {value}
             | ://[^\s/@:'"]*: ([^\s/@'"]+) @
             | \b((?:gh[pousr]_|github_pat_|glpat-)[a-z0-9_-]{{10,}})
             "#
@@ -324,6 +339,16 @@ mod tests {
             ("curl -d '{\"password\": \"hunter2\"}' x", "hunter2"),
             ("git clone https://bob:hunter2@git.example/x", "hunter2"),
             ("git clone https://ghp_abcdefghijkl@git.example/x", "ghp_"),
+            ("SECRET_KEY=hunter2 ./run", "hunter2"),
+            ("export JWT_SECRET_KEY='hunter2'", "hunter2"),
+            ("DB_PASS=hunter2 ./run", "hunter2"),
+            ("PASS=hunter2; login", "hunter2"),
+            ("SIGNING_KEY=hunter2 ./run", "hunter2"),
+            ("SECRET_KEY_BASE=hunter2 ./run", "hunter2"),
+            ("cryptsetup --passphrase hunter2", "hunter2"),
+            (r#"curl -d "{\"password\": \"hunter2\"}" x"#, "hunter2"),
+            (r#"curl -d '{"Authorization": "hunter2"}' x"#, "hunter2"),
+            ("iwr x -Headers @{Authorization='Basic hunter2'}", "hunter2"),
         ] {
             let out = scrubbed(cmd);
             assert!(!out.contains(secret), "{cmd} -> {out}");
@@ -344,6 +369,8 @@ mod tests {
             "curl -fsSL https://example.com/x -o out",
             "docker run --user 1000:1000 -p 80:80 web",
             "rsync a user@web:/x && ssh git@github.com",
+            "PWD=/srv make COMPASS=north bypass=1",
+            "pass show web && ssh-keygen -y -f key",
         ] {
             assert_eq!(scrubbed(cmd), cmd);
         }

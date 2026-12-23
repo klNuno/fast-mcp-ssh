@@ -39,7 +39,8 @@ keepalive = "30s"
 # Pinned fingerprints live in ~/.fast-mcp-ssh/known_hosts.toml.
 strict_host_key_checking = "tofu"
 
-# Append-only record of every call, one JSON object per line.
+# Append-only record of every command, copy and forward, one JSON object per
+# line.
 audit_log = true
 # audit_log_path = "~/.fast-mcp-ssh/audit.log"
 

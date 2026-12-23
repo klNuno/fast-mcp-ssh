@@ -5,6 +5,7 @@
 //! that receives a file. A source folder that ends with `/` gives its content.
 
 use std::collections::HashMap;
+use std::io::SeekFrom;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -16,7 +17,7 @@ use futures_util::{StreamExt, TryStreamExt, stream};
 use russh_sftp::client::error::Error as SftpError;
 use russh_sftp::client::{Config as SftpConfig, SftpSession, fs as sftp_fs};
 use russh_sftp::protocol::{FileAttributes, OpenFlags, StatusCode};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tokio::sync::OnceCell;
 use tokio_util::task::TaskTracker;
 
@@ -231,14 +232,13 @@ impl Remote {
     /// not exist yet.
     async fn resolve(&self, path: &str) -> Result<String> {
         let mut missing: Vec<&str> = Vec::new();
-        let mut at = path.trim_end_matches('/');
+        let mut at = trimmed(path);
         loop {
-            let known = if at.is_empty() { "/" } else { at };
-            match self.sftp.canonicalize(known).await {
+            match self.sftp.canonicalize(at).await {
                 Ok(real) => {
                     return Ok(missing.iter().rev().fold(real, |at, name| join(&at, name)));
                 }
-                Err(SftpError::Status(_)) if !at.is_empty() => {
+                Err(SftpError::Status(_)) if !is_top(at) => {
                     let (parent, name) = split(at);
                     missing.push(name);
                     at = parent;
@@ -289,13 +289,31 @@ fn join(folder: &str, name: &str) -> String {
     }
 }
 
+/// Without the slashes at its end, except for a root: `/`, or `D:/`, since `D:`
+/// alone is the folder where a program is on that drive.
+fn trimmed(path: &str) -> &str {
+    let short = path.trim_end_matches('/');
+    let name = short.trim_start_matches('/');
+    let is_root = name.is_empty() || name.len() == 2 && is_drive(name);
+    if is_root && short.len() < path.len() {
+        &path[..=short.len()]
+    } else {
+        short
+    }
+}
+
 /// `/a/b` is `/a` and `b`.
 fn split(path: &str) -> (&str, &str) {
     let path = path.trim_end_matches('/');
     match path.rfind('/') {
-        Some(at) => (&path[..at], &path[at + 1..]),
+        Some(at) => (trimmed(&path[..=at]), &path[at + 1..]),
         None => ("", path),
     }
+}
+
+/// Nothing is above it.
+fn is_top(path: &str) -> bool {
+    matches!(path, "" | "/")
 }
 
 /// A real path of this machine as the rest of this file writes it. Windows
@@ -432,8 +450,8 @@ impl Side {
                     return Ok(());
                 }
                 let mut missing = Vec::new();
-                let mut at = path.trim_end_matches('/');
-                while !at.is_empty() && self.stat(at).await?.is_none() {
+                let mut at = trimmed(path);
+                while !is_top(at) && self.stat(at).await?.is_none() {
                     missing.push(at);
                     at = split(at).0;
                 }
@@ -490,7 +508,10 @@ impl Side {
         };
         Ok(Reader {
             source,
-            left: (size > 0).then_some(size),
+            size: (size > 0).then_some(size),
+            done: 0,
+            grown: false,
+            whole: false,
         })
     }
 
@@ -596,9 +617,12 @@ impl Side {
 
 struct Reader {
     source: Source,
-    /// What is still to come of the announced size: asking a host for the end
-    /// of a file costs a round trip. Files of /proc announce none.
-    left: Option<u64>,
+    /// Where it ends, as far as is known. Files of /proc do not say.
+    size: Option<u64>,
+    done: u64,
+    /// It was longer than announced, and `size` was asked again.
+    grown: bool,
+    whole: bool,
 }
 
 enum Source {
@@ -606,23 +630,63 @@ enum Source {
     Remote(Box<sftp_fs::File>),
 }
 
+impl Source {
+    async fn size(&self) -> std::io::Result<Option<u64>> {
+        Ok(match self {
+            Source::Local(file) => Some(file.metadata().await?.len()),
+            Source::Remote(file) => file.metadata().await?.size,
+        })
+    }
+}
+
 impl Reader {
+    /// Adds the next piece to `buf`, or nothing at the end. A host is not
+    /// asked for the end when it is known without: that costs a round trip.
     async fn read(&mut self, buf: &mut BytesMut) -> std::io::Result<usize> {
-        if self.left == Some(0) {
+        if self.whole {
             return Ok(0);
         }
+        buf.reserve(CHUNK);
         let read = match &mut self.source {
             Source::Local(file) => file.read_buf(buf).await?,
             Source::Remote(file) => file.read_buf(buf).await?,
         };
-        self.left = self.left.map(|left| left.saturating_sub(read as u64));
+        self.done += read as u64;
+        if !self.grown && self.size.is_some_and(|size| size < self.done) {
+            // Up to where it is now, or a log that is written faster than it
+            // is read would never end.
+            let size = self.source.size().await?;
+            self.size = size.filter(|size| *size >= self.done);
+            self.grown = true;
+        }
+        let is_there = self.size.is_some_and(|size| size <= self.done);
+        self.whole = is_there && (self.grown || is_last(read));
         Ok(read)
     }
 
     /// It ended before the size that was announced.
     fn is_short(&self) -> bool {
-        self.left.is_some_and(|left| left > 0)
+        self.size.is_some_and(|size| self.done < size)
     }
+
+    /// Goes on with the last `count` bytes. Gives how many it left out.
+    async fn jump(&mut self, count: u64) -> std::io::Result<u64> {
+        let to = self.size.unwrap_or(0).saturating_sub(count);
+        if to <= self.done {
+            return Ok(0);
+        }
+        match &mut self.source {
+            Source::Local(file) => file.seek(SeekFrom::Start(to)).await?,
+            Source::Remote(file) => file.seek(SeekFrom::Start(to)).await?,
+        };
+        Ok(to - std::mem::replace(&mut self.done, to))
+    }
+}
+
+/// Whether nothing can follow a piece of this length. A host gives 32 KB or
+/// more of a longer file, and at most a round number or what fits a packet.
+fn is_last(piece: usize) -> bool {
+    piece < 32 * 1024 || !piece.is_multiple_of(1024) && piece < 255 * 1024
 }
 
 enum Writer {
@@ -877,13 +941,8 @@ pub async fn copy(
 ) -> Result<Copied> {
     let content_only = source.ends_with(['/', '\\']);
     let into = dest.is_empty() || dest == "." || dest.ends_with(['/', '\\']);
-    let source = from.absolute(source).await?;
-    let source = source.trim_end_matches('/');
-    let dest = to.absolute(dest).await?;
-    let dest = match dest.trim_end_matches('/') {
-        "" => "/",
-        dest => dest,
-    };
+    let (source, dest) = (from.absolute(source).await?, to.absolute(dest).await?);
+    let (source, dest) = (trimmed(&source), trimmed(&dest));
     status.set("looking at the files");
     let (parent, name) = split(source);
     // Where the copy goes, unless it is a file for a folder that exists. All
@@ -944,9 +1003,8 @@ pub async fn copy(
     if let Some(there) = item.in_the_way() {
         return Err(Error::usage(format!("{}: {there}", to.shown(&target))));
     }
-    let is_folder = item.is_folder();
-    let mut done = if is_folder {
-        copy_folder(from, to, item, status).await?
+    let mut done = if item.is_folder() {
+        copy_folder(from, to, item, None, status).await?
     } else {
         let copy = Copy {
             from,
@@ -962,11 +1020,11 @@ pub async fn copy(
             ..Copied::default()
         }
     };
-    done.is_folder = is_folder;
     done.place = to.shown(&target);
     Ok(done)
 }
 
+/// Copies what a pattern names in a folder, as if it held nothing else.
 async fn copy_matching(
     from: &Side,
     folder: &str,
@@ -975,35 +1033,33 @@ async fn copy_matching(
     dest: &str,
     status: &Status,
 ) -> Result<Copied> {
-    let mut all = Copied {
-        is_folder: true,
-        place: to.shown(dest),
-        ..Copied::default()
+    let (meta, real, old, place) = tokio::join!(
+        from.stat(folder),
+        from.reach(folder, Access::Read),
+        to.stat(dest),
+        to.reach(dest, Access::Write)
+    );
+    let Some(meta) = meta? else {
+        return Err(not_found(from, &join(folder, pattern)).await);
     };
-    for (name, _) in matching(from, folder, pattern).await? {
-        if !to.accepts(&name) {
-            all.left.push(format!("{name} ({NO_NAME})"));
-            continue;
-        }
-        let source = join(folder, &name);
-        let one = Box::pin(copy(from, &source, to, &format!("{dest}/"), status)).await;
-        match one {
-            Ok(one) => {
-                all.bytes += one.bytes;
-                all.files += one.files;
-                all.same += one.same;
-                all.left.extend(one.left);
-            }
-            Err(e) if e.kind == ErrorKind::Blocked => all.left.push(format!("{name} (protected)")),
-            Err(e) => return Err(e),
-        }
+    let top = Item {
+        from: real?,
+        to: place?,
+        // It is not copied itself, and neither is its mode.
+        meta: Meta { mode: None, ..meta },
+        old: old?,
+        dated: false,
+    };
+    if let Some(there) = top.in_the_way() {
+        return Err(Error::usage(format!("{}: {there}", to.shown(dest))));
     }
-    Ok(all)
+    let mut done = copy_folder(from, to, top, Some(pattern), status).await?;
+    done.place = to.shown(dest);
+    Ok(done)
 }
 
 /// What a pattern names in a folder, at least one entry.
 async fn matching(side: &Side, folder: &str, pattern: &str) -> Result<Vec<(String, Meta)>> {
-    let folder = if folder.is_empty() { "/" } else { folder };
     let mut found = side.list(folder).await?;
     found.retain(|(name, _)| matches(pattern, name));
     if found.is_empty() {
@@ -1024,12 +1080,9 @@ async fn not_found(side: &Side, path: &str) -> Error {
     const SHOWN: usize = 20;
     let mut folder = split(path).0;
     let entries = loop {
-        match side
-            .list(if folder.is_empty() { "/" } else { folder })
-            .await
-        {
+        match side.list(folder).await {
             Ok(entries) => break entries,
-            Err(_) if folder.is_empty() => break Vec::new(),
+            Err(_) if is_top(folder) => break Vec::new(),
             Err(_) => folder = split(folder).0,
         }
     };
@@ -1047,7 +1100,6 @@ async fn not_found(side: &Side, path: &str) -> Error {
     names.truncate(SHOWN);
     let mut text = format!("{}: no such file or folder", side.shown(path));
     if !names.is_empty() {
-        let folder = if folder.is_empty() { "/" } else { folder };
         text.push_str(&format!(
             ". {} has: {}",
             side.shown(folder),
@@ -1069,15 +1121,27 @@ fn closest_first(names: &mut [String], wanted: &str) {
     names.sort_by(|a, b| shared(b).cmp(&shared(a)).then_with(|| a.cmp(b)));
 }
 
-async fn copy_folder(from: &Side, to: &Side, top: Item, status: &Status) -> Result<Copied> {
-    if from.is_same_machine(to) && is_within(&top.to, &top.from) {
+/// Copies a folder, or what `pattern` names in it.
+async fn copy_folder(
+    from: &Side,
+    to: &Side,
+    top: Item,
+    pattern: Option<&str>,
+    status: &Status,
+) -> Result<Copied> {
+    let place = top.to.clone();
+    let holds_it = |folder: &Item| from.is_same_machine(to) && is_within(&place, &folder.from);
+    if pattern.is_none() && holds_it(&top) {
         return Err(Error::usage(format!(
             "{}: inside the folder to copy",
             to.shown(&top.to)
         )));
     }
     let source = from.shown(&top.from);
-    let mut done = Copied::default();
+    let mut done = Copied {
+        is_folder: true,
+        ..Copied::default()
+    };
     let mut files = Vec::new();
     // The folders to create, level by level, once all is read. Under another
     // name of the same machine the copy can still go inside its source: it
@@ -1088,7 +1152,8 @@ async fn copy_folder(from: &Side, to: &Side, top: Item, status: &Status) -> Resu
     while !folders.is_empty() {
         let level = std::mem::take(&mut folders).into_iter();
         let mut level = stream::iter(level.map(|(path, folder)| async move {
-            let found = content(from, to, &path, &folder).await?;
+            let pattern = pattern.filter(|_| path.is_empty());
+            let found = content(from, to, &path, &folder, pattern).await?;
             Ok::<_, Error>((folder, found))
         }))
         .buffered(AT_ONCE);
@@ -1097,6 +1162,10 @@ async fn copy_folder(from: &Side, to: &Side, top: Item, status: &Status) -> Resu
             for (path, item) in found {
                 match item {
                     Err(why) => done.left.push(format!("{path} ({why})")),
+                    // Only a pattern can name such a folder.
+                    Ok(item) if item.is_folder() && holds_it(&item) => {
+                        done.left.push(format!("{path} (the copy goes there)"));
+                    }
                     Ok(item) if item.is_folder() => folders.push((path, item)),
                     Ok(item) if item.is_same() => done.same += 1,
                     Ok(item) => files.push(item),
@@ -1145,14 +1214,21 @@ async fn content(
     to: &Side,
     path: &str,
     folder: &Item,
+    pattern: Option<&str>,
 ) -> Result<Vec<(String, Result<Item, &'static str>)>> {
+    let here = async {
+        match pattern {
+            Some(pattern) => matching(from, &folder.from, pattern).await,
+            None => from.list(&folder.from).await,
+        }
+    };
     let there = async {
         match folder.old {
             Some(_) => to.list(&folder.to).await,
             None => Ok(Vec::new()),
         }
     };
-    let (new, old) = tokio::try_join!(from.list(&folder.from), there)?;
+    let (new, old) = tokio::try_join!(here, there)?;
     let old: HashMap<_, _> = old.into_iter().collect();
     let found = new.into_iter().map(|(name, meta)| {
         let mut item = Item {
@@ -1192,7 +1268,7 @@ impl Copy<'_> {
 
     async fn file(&self, item: &Item) -> Result<()> {
         let mut reader = self.from.reader(&item.from, item.meta.size).await?;
-        let mut buf = BytesMut::with_capacity(CHUNK);
+        let mut buf = BytesMut::new();
         let read = |e| self.failed(self.from, &item.from, &e);
         let mut len = reader.read(&mut buf).await.map_err(read)?;
         let mut partial = Partial {
@@ -1206,8 +1282,9 @@ impl Copy<'_> {
         while len > 0 {
             writer.write(&buf).await.map_err(write)?;
             let sent = self.bytes.fetch_add(len as u64, Ordering::Relaxed) + len as u64;
+            let total = self.total.max(sent);
             self.status
-                .set(format!("copied {} of {}", size(sent), size(self.total)));
+                .set(format!("copied {} of {}", size(sent), size(total)));
             buf.clear();
             len = reader.read(&mut buf).await.map_err(read)?;
         }
@@ -1304,7 +1381,7 @@ pub async fn show(remote: &Arc<Remote>, path: &str, limit: usize, images: u64) -
     }
     let failed = |e: std::io::Error| Error::failed(format!("{shown}: {e}"));
     let mut reader = side.reader(&real, meta.size).await?;
-    let mut buf = BytesMut::with_capacity(CHUNK);
+    let mut buf = BytesMut::new();
     while buf.len() < 16 && reader.read(&mut buf).await.map_err(failed)? > 0 {}
     if let Some(mime) = image(&buf) {
         if meta.size > MAX_IMAGE.min(MAX_IMAGES.saturating_sub(images)) {
@@ -1313,9 +1390,7 @@ pub async fn show(remote: &Arc<Remote>, path: &str, limit: usize, images: u64) -
                 size(meta.size)
             )));
         }
-        while reader.read(&mut buf).await.map_err(failed)? > 0 {
-            buf.reserve(CHUNK);
-        }
+        while reader.read(&mut buf).await.map_err(failed)? > 0 {}
         return Ok(Shown::Image {
             data: buf.to_vec(),
             mime,
@@ -1331,6 +1406,13 @@ pub async fn show(remote: &Arc<Remote>, path: &str, limit: usize, images: u64) -
     loop {
         kept.push(&buf);
         buf.clear();
+        // What would be cut out of a long text is not read.
+        if reader.done >= limit as u64 {
+            match reader.jump(limit as u64).await.map_err(failed)? {
+                0 => {}
+                left_out => kept.skip(left_out),
+            }
+        }
         if reader.read(&mut buf).await.map_err(failed)? == 0 {
             break;
         }
@@ -1398,6 +1480,9 @@ mod tests {
         Side::Local(guards())
     }
 
+    /// Those of the host below.
+    const FOLDERS: [&str; 2] = ["/box", "/D:/"];
+
     /// A host with its files in memory, which writes down what it is asked.
     #[derive(Clone, Default)]
     struct Fake(Arc<Mutex<Disk>>);
@@ -1413,10 +1498,12 @@ mod tests {
         old: bool,
         /// No file with this content gets another name.
         stuck: Option<&'static str>,
-        /// What `/box` says it holds.
+        /// What a folder says it holds.
         names: Vec<&'static str>,
         /// The sizes it gives, the last one first, instead of the real ones.
         sizes: Vec<u64>,
+        /// How much longer a file is each time it is read.
+        grows: usize,
     }
 
     impl Fake {
@@ -1512,7 +1599,7 @@ mod tests {
                 Some(disk.sizes.pop().unwrap_or(size))
             });
             let (size, mode) = match size {
-                None if path == "/box" => (0, 0o040_755),
+                None if FOLDERS.contains(&path.as_str()) => (0, 0o040_755),
                 size => (size.ok_or(Code::NoSuchFile)?, 0o100_640),
             };
             let attrs = FileAttributes {
@@ -1523,8 +1610,17 @@ mod tests {
             Ok(Attrs { id, attrs })
         }
 
+        async fn fstat(&mut self, id: u32, handle: SftpHandle) -> Result<Attrs, Code> {
+            let size = self.note("fstat", |disk| disk.files[&path_of(&handle)].len());
+            let attrs = FileAttributes {
+                size: Some(size as u64),
+                ..FileAttributes::empty()
+            };
+            Ok(Attrs { id, attrs })
+        }
+
         async fn opendir(&mut self, id: u32, path: String) -> Result<Handle, Code> {
-            assert_eq!(path, "/box");
+            assert!(FOLDERS.contains(&path.as_str()), "{path}");
             let handle = path.into();
             Ok(Handle { id, handle })
         }
@@ -1580,8 +1676,12 @@ mod tests {
             length: u32,
         ) -> Result<Data, Code> {
             let data: Vec<u8> = self.note("read", |disk| {
-                let file = disk.files[&path_of(&handle)].iter().copied();
-                file.skip(from as usize).take(length as usize).collect()
+                let file = disk.files.get_mut(&path_of(&handle)).unwrap();
+                let start = file.len().min(from as usize);
+                let end = file.len().min(start + length as usize);
+                let data = file[start..end].to_vec();
+                file.resize(file.len() + disk.grows, b'+');
+                data
             });
             if data.is_empty() {
                 return Err(Code::Eof);
@@ -1724,6 +1824,63 @@ mod tests {
         fake.set(|disk| disk.sizes = vec![4096, 4096]);
         let got = copy(&web, "/srv/a", &local(), &to, &Status::default()).await;
         assert_eq!(got.unwrap().bytes, 3);
+    }
+
+    #[tokio::test]
+    async fn a_file_that_grew_is_copied_as_it_is_now() {
+        let dir = tempfile::tempdir().unwrap();
+        let to = dir.path().join("a");
+        let long = "0123456789".repeat(40_000);
+        let fake = Fake::with("/srv/a", &long);
+        let web = Side::Remote(fake.remote(Os::Posix, None).await);
+        let status = Status::default();
+        fake.set(|disk| disk.sizes = vec![1000]);
+        let got = copy(&web, "/srv/a", &local(), &slashed(&to), &status).await;
+        assert_eq!(got.unwrap().bytes, 400_000);
+        assert_eq!(std::fs::read(&to).unwrap(), long.as_bytes());
+        // One that is written faster than it is read has an end too.
+        fake.set(|disk| disk.grows = 400_000);
+        let (here, to) = (local(), slashed(&to));
+        let got = copy(&web, "/srv/a", &here, &to, &status);
+        let got = tokio::time::timeout(Duration::from_secs(20), got).await;
+        assert!(got.unwrap().unwrap().bytes >= 400_000);
+    }
+
+    #[tokio::test]
+    async fn the_middle_of_a_long_text_is_not_read() {
+        let line = |i: usize| format!("line {i}\n");
+        let text: String = (0..500_000).map(line).collect();
+        let fake = Fake::with("/srv/log", &text);
+        let web = fake.remote(Os::Posix, None).await;
+        fake.asked();
+        let shown = show(&web, "/srv/log", 4000, 0).await.unwrap();
+        let Shown::Text(shown) = shown else {
+            panic!("not a text")
+        };
+        assert!(shown.starts_with("line 0\nline 1\n"), "{shown}");
+        assert!(shown.ends_with("line 499998\nline 499999\n"), "{shown}");
+        // The way to the rest leads to the first byte that was left out.
+        let (start, rest) = shown.split_once("[... ").unwrap();
+        assert!(rest.contains(&format!("`tail -c +{} ", start.len() + 1)));
+        let reads = fake.asked().iter().filter(|a| **a == "read").count();
+        assert!(reads < 10, "{reads} reads of {} bytes", text.len());
+    }
+
+    #[tokio::test]
+    async fn a_drive_can_be_copied_from_its_top() {
+        let dir = tempfile::tempdir().unwrap();
+        let fake = Fake::with("/D:/a.log", "four");
+        let pc = Side::Remote(fake.remote(Os::Windows, None).await);
+        for source in ["D:/*.log", r"D:\*.log", "D:/"] {
+            fake.set(|disk| disk.names = vec!["a.log"]);
+            let to = format!("{}/", slashed(dir.path()));
+            let got = copy(&pc, source, &local(), &to, &Status::default()).await;
+            let got = got.unwrap_or_else(|e| panic!("{source}: {e}"));
+            assert_eq!(got.files, 1, "{source}");
+            let copied = dir.path().join("a.log");
+            assert_eq!(std::fs::read(&copied).unwrap(), b"four");
+            std::fs::remove_file(copied).unwrap();
+        }
     }
 
     #[tokio::test]
@@ -1955,6 +2112,19 @@ mod tests {
                 .await
                 .is_err()
         );
+        // As for a folder: what is there already stays, and so does what is
+        // protected or would never end.
+        std::fs::create_dir(dir.path().join("sub")).unwrap();
+        std::fs::write(dir.path().join("sub/deep.log"), "x").unwrap();
+        std::fs::write(dir.path().join("key.pem"), "x").unwrap();
+        let mut done = run(&format!("{d}/*"), &format!("{d}/logs")).await.unwrap();
+        done.left.sort();
+        assert_eq!(
+            done.left,
+            ["key.pem (protected)", "logs (the copy goes there)"]
+        );
+        assert_eq!((done.files, done.same), (2, 2));
+        assert!(dir.path().join("logs/sub/deep.log").is_file());
     }
 
     #[tokio::test]
@@ -2027,6 +2197,32 @@ mod tests {
         assert_eq!(split_host("/a:b"), None);
         assert_eq!(split_host("plain"), None);
         assert!(is_drive("C:") && is_drive("c:/x") && !is_drive("ab:/x") && !is_drive("C:x"));
+    }
+
+    #[test]
+    fn a_root_keeps_its_slash() {
+        for (path, folder, name) in [
+            ("/a/b", "/a", "b"),
+            ("/a/b/", "/a", "b"),
+            ("/a", "/", "a"),
+            ("/D:/x", "/D:/", "x"),
+            ("D:/x", "D:/", "x"),
+            ("D:/x/y", "D:/x", "y"),
+            ("x", "", "x"),
+        ] {
+            assert_eq!(split(path), (folder, name), "{path}");
+        }
+        for (path, short) in [
+            ("D:/", "D:/"),
+            ("/D:/", "/D:/"),
+            ("/", "/"),
+            ("//", "/"),
+            ("/a/", "/a"),
+            ("D:/a//", "D:/a"),
+            ("", ""),
+        ] {
+            assert_eq!(trimmed(path), short, "{path}");
+        }
     }
 
     #[test]

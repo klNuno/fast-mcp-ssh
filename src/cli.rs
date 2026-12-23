@@ -12,7 +12,7 @@ use bytes::Bytes;
 use clap::{Parser, Subcommand};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{Mutex, Notify, Semaphore};
-use tokio::time::sleep;
+use tokio::time::{sleep, timeout};
 use tracing_subscriber::EnvFilter;
 
 use crate::audit::{Entry, Record};
@@ -26,7 +26,7 @@ use crate::exec::{self, Part, Status, Wait};
 use crate::files::{self, Remote, Side};
 use crate::gate::Gate;
 use crate::known_hosts::KnownHosts;
-use crate::tools::describe;
+use crate::tools::{describe, ending};
 use crate::{forward, hub, mcp, remote};
 
 /// Three years.
@@ -35,6 +35,9 @@ const FOREVER: Duration = Duration::from_secs(100_000_000);
 const LAST_JOBS: Duration = Duration::from_millis(500);
 /// How long a command that was stopped may take to end.
 const LAST_WORDS: Duration = Duration::from_secs(5);
+/// How long the service may take to hear that a command has to stop. Closing
+/// the stream tells it too.
+const TO_HEAR: Duration = Duration::from_secs(1);
 /// As `timeout(1)` answers when the time is up.
 const TIMED_OUT: i32 = 124;
 
@@ -225,8 +228,14 @@ async fn act(command: Command, config: Arc<ConfigFile>, client: &Arc<Client>) ->
         Command::Job { id, timeout, kill } => job(client, id, timeout, kill).await,
         Command::Hosts => hosts(client).await,
         Command::Forward { host, to, port } => {
-            let (_, target) = config.find(Some(&host))?;
-            let opened = forward::open(Arc::clone(client), &target.host, &to, port).await?;
+            let (loaded, target) = config.find(Some(&host))?;
+            let entry = Entry::new(&loaded.config.defaults, &target, "forward", &to);
+            let opened = forward::open(Arc::clone(client), &target.host, &to, port).await;
+            entry.end(Record {
+                error: opened.as_ref().err(),
+                ..Record::default()
+            });
+            let opened = opened?;
             say(&opened.local.to_string());
             opened.run().await;
             Ok(0)
@@ -290,7 +299,7 @@ async fn run_exec(client: &Client, args: ExecArgs) -> Result<i32> {
 }
 
 /// Asks on the terminal what an MCP client would ask in a window.
-fn confirm(loaded: &Loaded, target: &Target, command: &str) -> Result<()> {
+fn confirm(loaded: &Arc<Loaded>, target: &Target, command: &str) -> Result<()> {
     let Some(question) = Gate::default().check(loaded, target, command)? else {
         return Ok(());
     };
@@ -369,7 +378,8 @@ async fn pipe(client: &Client, request: Exec, limit: Option<Duration>) -> Result
             // Nobody reads any more, as in `| head`.
             () = unread.notified() => 141,
         };
-        let _ = orders.lock().await.order(&Order::Kill).await;
+        let kill = async { orders.lock().await.order(&Order::Kill).await };
+        let _ = timeout(TO_HEAR, kill).await;
         code
     };
     let mut output = pin!(output);
@@ -497,7 +507,11 @@ async fn job(
         part: Part::Ends,
         status: &status,
     };
-    let seen = exec::attach(client, &id, 0, kill, wait).await?;
+    let (info, seen) = exec::attach(client, &id, 0, kill, wait).await?;
+    if kill || (seen.end.exit.is_some() && !info.told) {
+        let (tool, target) = (if kill { "kill" } else { "job" }, info.target());
+        Entry::new(&loaded.config.defaults, &target, tool, &info.cmd).end(ending(&seen));
+    }
     say(&seen.text());
     match seen.end.exit {
         None => Ok(TIMED_OUT),
