@@ -1,5 +1,5 @@
 // Anything written to stdout outside of the rmcp transport corrupts the MCP
-// JSON-RPC framing — the client silently disconnects. These deny lints make
+// JSON-RPC framing: the client silently disconnects. These deny lints make
 // the build fail before that happens.
 #![deny(clippy::print_stdout, clippy::print_stderr)]
 #![doc = include_str!("../README.md")]
@@ -11,16 +11,21 @@
 //! surface: they can change in any release without a major version bump.
 
 pub mod audit;
+pub mod cli;
+pub mod client;
 pub mod config;
 pub mod confirm;
-pub mod errors;
+pub mod engine;
+pub mod error;
+pub mod exec;
+pub mod files;
 pub mod forward;
+pub mod gate;
 pub mod guards;
+pub mod hub;
 pub mod known_hosts;
+pub mod mcp;
 pub mod output;
-pub mod server;
-pub mod session;
-pub mod sftp;
+pub mod remote;
 pub mod ssh_config;
-pub mod tail;
 pub mod tools;

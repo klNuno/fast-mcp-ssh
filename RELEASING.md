@@ -33,16 +33,14 @@ naming the repository `klNuno/fast-mcp-ssh` and the workflow file name
    `cargo publish --locked` refuses a lockfile that disagrees with the manifest.
 2. Commit, push, wait for CI to go green. The release workflow does not re-run
    the test suite.
-3. Add the `CHANGELOG.md` entry. The generated notes are a commit list; the
-   published ones should be the changelog section, set with
-   `gh release edit vX.Y.Z --notes-file <file> --draft`.
-4. `git tag -a vX.Y.Z -m "vX.Y.Z"` and push the tag. The draft release appears
+3. `git tag -a vX.Y.Z -m "vX.Y.Z"` and push the tag. The draft release appears
    with its assets.
-5. Read the draft. Every archive present, `SHA256SUMS.txt` there, notes say
-   what changed.
-6. Press Publish. The crate and the registry entry go up on their own.
+4. Read the draft. Every archive present, `SHA256SUMS.txt` there. The notes stay
+   as the workflow wrote them, the titles of the commits since the last tag:
+   what needs explaining goes in the pull request and the README.
+5. Press Publish. The crate and the registry entry go up on their own.
 
-Nothing here is spent until step 6, so a draft that is wrong gets thrown away
+Nothing here is spent until step 5, so a draft that is wrong gets thrown away
 rather than patched: `gh release delete vX.Y.Z --cleanup-tag`, fix, tag again.
 After it, a crates.io version can be yanked and never replaced.
 

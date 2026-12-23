@@ -1,13 +1,12 @@
 [package]
 name = "fast-mcp-ssh"
-version = "0.5.2"
+version = "0.6.0"
 edition = "2024"
 rust-version = "1.89"
-description = "MCP server giving AI agents SSH, SFTP, persistent PTY shells, host-to-host copies and remote desktop screenshots. One Rust binary, no runtime."
+description = "SSH for AI agents, as an MCP server and a command line: commands, file copies and long jobs in one tool."
 license = "MIT"
 readme = "README.md"
 repository = "https://github.com/klNuno/fast-mcp-ssh"
-homepage = "https://github.com/klNuno/fast-mcp-ssh"
 documentation = "https://docs.rs/fast-mcp-ssh"
 keywords = ["mcp", "mcp-server", "ssh", "sftp", "ai-agent"]
 categories = [
@@ -29,8 +28,7 @@ name = "fast-mcp-ssh"
 path = "src/main.rs"
 
 [dependencies]
-# Keep the default server features except for the optional chrono integration.
-rmcp = { version = "3.15", default-features = false, features = ["base64", "skill-digest", "server", "macros", "transport-io", "elicitation", "schemars"] }
+rmcp = { version = "3.15", default-features = false, features = ["server", "transport-io", "elicitation"] }
 # russh 0.66 gates previously built-in algorithms and encrypted keys behind features.
 russh = { version = "0.66", default-features = false, features = [
     "ring",
@@ -39,31 +37,25 @@ russh = { version = "0.66", default-features = false, features = [
     "key-ecdsa", "key-rsa", "key-encryption", "hash-sha1",
 ] }
 russh-sftp = "4.0"
-tokio = { version = "1", features = ["rt", "macros", "io-util", "net", "fs", "time", "sync"] }
-mimalloc = { version = "0.1", default-features = false }
+ring = "0.17"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "io-util", "io-std", "net", "fs", "time", "sync", "signal", "process"] }
+tokio-util = { version = "0.7", features = ["rt"] }
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+bytes = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-schemars = "1"
 toml = "1.1"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 tracing-appender = "0.2"
-anyhow = "1"
 thiserror = "2"
 regex = "1"
-dashmap = "6"
-arc-swap = "1"
 dirs = "7"
 shellexpand = "3"
 clap = { version = "4", features = ["derive"] }
-zeroize = { version = "1", features = ["derive"] }
-memchr = "2"
+zeroize = { version = "1", features = ["derive", "serde"] }
 getrandom = "0.4"
 base64 = "0.23"
-# Decode + downscale + re-encode a remote screenshot before it reaches the
-# model. Default features pull in every format decoder; `shot` only ever sees
-# what the remote capture tool wrote, which is PNG or JPEG.
-image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 time = { version = "0.3", default-features = false, features = ["std", "formatting"] }
 
 [dev-dependencies]

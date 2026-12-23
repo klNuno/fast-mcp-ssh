@@ -1,13 +1,13 @@
-"""Benchmark fast-mcp-ssh against other stdio SSH MCP servers.
+"""Benchmark fast-mcp-ssh against other stdio SSH MCP servers, or against an older version.
 
-Runs a fixed set of scenarios against each server N times, measures wall-clock
-latency and response payload size, and emits CSV + a markdown summary. Servers
-are declared in a JSON file so no host, key path or binary location is baked
-into the repo:
+The servers are described in a JSON file, so that no host, key path or binary
+location ends up in the repo:
 
     [
       {"name": "fast-mcp-ssh", "adapter": "fast", "target": "target",
        "cmd": ["fast-mcp-ssh", "--config", "/path/to/bench-hosts.toml"]},
+      {"name": "0.5.2", "adapter": "fast-0.5", "target": "target",
+       "cmd": ["/path/to/0.5.2/fast-mcp-ssh", "--config", "/path/to/bench-hosts.toml"]},
       {"name": "mcp-ssh-manager", "adapter": "mgr", "target": "target",
        "cmd": ["node", "/path/to/mcp-ssh-manager/src/index.js"],
        "env": {"SSH_ENV_PATH": "/path/to/mgr.env"}},
@@ -15,17 +15,13 @@ into the repo:
        "cmd": ["node", "/path/to/build/index.js", "--host", "10.0.0.1", "..."]}
     ]
 
-`adapter` picks how a scenario maps onto that server's tool surface; add one to
-ADAPTERS to bench another server.
+`adapter` says which tools of a server do the work: see ADAPTERS.
 
-Usage:
-    python bench.py --servers servers.json --iterations 30 --output results/
+    python bench.py --servers servers.json --iterations 30 --output results/v1.2.3
 
-Environment:
-    BENCH_TOKEN_API_KEY   required for token counting; the section is skipped when absent
-    BENCH_TOKEN_BASE_URL  any OpenAI-shaped endpoint, default https://api.deepseek.com
-    BENCH_TOKEN_MODEL     default 'deepseek-v4-flash'
-    BENCH_HOST            free-text description of the machine running the bench
+The servers take turns, each iteration starting with another one, so that they
+all get the same share of what else the machines are doing. Sizes are in tokens
+when `tiktoken` is installed, in characters otherwise.
 """
 
 from __future__ import annotations
@@ -36,450 +32,321 @@ import json
 import os
 import statistics
 import sys
+import tempfile
 import time
-from dataclasses import dataclass, field
+from collections import defaultdict
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
 
 sys.path.insert(0, str(Path(__file__).parent))
 from client import McpStdio
 
-HEREDOC = "__EOF_BENCH__"
+try:
+    import tiktoken
+
+    UNIT = "tokens"
+    _encoding = tiktoken.get_encoding("o200k_base")
+    size = lambda text: len(_encoding.encode(text, disallowed_special=()))  # noqa: E731
+except ImportError:
+    UNIT = "characters"
+    size = len
+
+Call = tuple[str, dict]
+BURST = 16
+END = "__EOF_BENCH__"
 
 
 @dataclass
 class Adapter:
-    """Maps the three scenario kinds onto one server's tool surface."""
+    """How a server runs a command, writes a file, reads one, and does all three."""
 
-    exec_call: Callable[[str, str, int], tuple[str, dict] | None]
-    write_call: Callable[[str, str, str], tuple[str, dict] | None]
-    read_call: Callable[[str, str], tuple[str, dict] | None]
-
-
-@dataclass
-class ServerSpec:
-    name: str
-    cmd: list[str]
-    adapter: Adapter
-    target: str
-    env: dict[str, str] | None = None
+    run: Callable[[str, str], Call]
+    write: Callable[[str, str, str], Call]
+    read: Callable[[str, str], Call]
+    # host, local script, remote script, command, remote result, local result
+    round_trip: Callable[[str, str, str, str, str, str], list[Call]]
 
 
-# --- fast-mcp-ssh: purpose-built tools for each kind ------------------------
+def mgr(host: str, cmd: str) -> Call:
+    return "ssh_execute", {"server": host, "command": cmd, "timeout": 10_000}
 
 
-def fast_exec(host: str, cmd: str, timeout: int):
-    return ("exec", {"host": host, "cmd": cmd, "timeout": timeout})
+def fangjunjie(_: str, cmd: str) -> Call:
+    return "execute-command", {"cmdString": cmd, "timeout": 10_000}
 
 
-def fast_wr(host: str, remote: str, content: str):
-    return ("wr", {"host": host, "remote": remote, "content": content})
+def heredoc(run: Callable[[str, str], Call]) -> Callable[[str, str, str], Call]:
+    return lambda host, path, text: run(host, f"cat > {path} <<'{END}'\n{text}\n{END}")
 
 
-def fast_dn(host: str, remote: str):
-    return ("dn", {"host": host, "remote": remote})
+ADAPTERS = {
+    "fast": Adapter(
+        run=lambda host, cmd: ("exec", {"host": host, "cmd": cmd}),
+        write=lambda host, path, text: (
+            "exec",
+            {"host": host, "cmd": f"cat > {path}", "stdin": text},
+        ),
+        read=lambda host, path: ("exec", {"host": host, "cmd": f"cat {path}"}),
+        round_trip=lambda host, script, there, cmd, result, back: [
+            ("exec", {"host": host, "cmd": cmd, "put": {script: there}, "get": {result: back}})
+        ],
+    ),
+    "fast-0.5": Adapter(
+        run=lambda host, cmd: ("exec", {"host": host, "cmd": cmd}),
+        write=lambda host, path, text: ("wr", {"host": host, "remote": path, "content": text}),
+        read=lambda host, path: ("dn", {"host": host, "remote": path}),
+        round_trip=lambda host, script, there, cmd, result, back: [
+            ("up", {"host": host, "local": script, "remote": there}),
+            ("exec", {"host": host, "cmd": cmd}),
+            ("dn", {"host": host, "remote": result, "local": back}),
+        ],
+    ),
+    "mgr": Adapter(
+        run=mgr,
+        write=heredoc(mgr),
+        read=lambda host, path: mgr(host, f"cat {path}"),
+        round_trip=lambda host, script, there, cmd, result, back: [
+            ("ssh_upload", {"server": host, "localPath": script, "remotePath": there}),
+            mgr(host, cmd),
+            ("ssh_download", {"server": host, "remotePath": result, "localPath": back}),
+        ],
+    ),
+    "fangjunjie": Adapter(
+        run=fangjunjie,
+        write=heredoc(fangjunjie),
+        read=lambda host, path: fangjunjie(host, f"cat {path}"),
+        round_trip=lambda host, script, there, cmd, result, back: [
+            ("upload", {"localPath": script, "remotePath": there}),
+            fangjunjie(host, cmd),
+            ("download", {"remotePath": result, "localPath": back}),
+        ],
+    ),
+}
 
-
-# --- mcp-ssh-manager: one exec tool, no inline write ------------------------
-
-
-def mgr_exec(server: str, cmd: str, timeout: int):
-    return ("ssh_execute", {"server": server, "command": cmd, "timeout": timeout})
-
-
-def mgr_wr(server: str, remote: str, content: str):
-    # No inline write tool: ssh_upload takes a local path, so a write costs a
-    # full shell round-trip through a heredoc.
-    return (
-        "ssh_execute",
-        {
-            "server": server,
-            "command": f"cat > {remote} <<'{HEREDOC}'\n{content}\n{HEREDOC}",
-            "timeout": 10,
-        },
-    )
-
-
-def mgr_dn(server: str, remote: str):
-    return ("ssh_execute", {"server": server, "command": f"cat {remote}", "timeout": 10})
-
-
-# --- @fangjunjie/ssh-mcp-server: a single execute-command tool --------------
-
-
-def fj_exec(_server: str, cmd: str, timeout: int):
-    return ("execute-command", {"cmdString": cmd, "timeout": timeout * 1000})
-
-
-def fj_wr(_server: str, remote: str, content: str):
-    return (
-        "execute-command",
-        {"cmdString": f"cat > {remote} <<'{HEREDOC}'\n{content}\n{HEREDOC}", "timeout": 10000},
-    )
-
-
-def fj_dn(_server: str, remote: str):
-    return ("execute-command", {"cmdString": f"cat {remote}", "timeout": 10000})
-
-
-ADAPTERS: dict[str, Adapter] = {
-    "fast": Adapter(fast_exec, fast_wr, fast_dn),
-    "mgr": Adapter(mgr_exec, mgr_wr, mgr_dn),
-    "fangjunjie": Adapter(fj_exec, fj_wr, fj_dn),
+COMMANDS = {
+    "echo": "echo ok",
+    "uname": "uname -a; whoami; pwd",
+    "seq": "seq 1 5000",
+    "ls": "ls -la /etc | head -100",
+    "missing": "ls /nonexistent",
+}
+LABELS = {
+    "start": "start, to the first answer",
+    "first": "first call, login included",
+    "echo": "`echo ok`",
+    "uname": "`uname -a; whoami; pwd`",
+    "seq": "`seq 1 5000`",
+    "ls": "`ls -la /etc \\| head -100`",
+    "missing": "`ls /nonexistent`",
+    "write": "write a 1 KB file",
+    "read": "read a 1 KB file",
+    "round trip": "send a script, run it, fetch its result",
+    "burst": f"{BURST} calls at once",
+    "exit": "end, once its client has left",
 }
 
 
-@dataclass
-class ScenarioRun:
-    server: str
-    scenario: str
-    iter: int
-    ms: float
-    chars: int
-    error: str | None = None
+class Server:
+    def __init__(self, entry: dict, scratch: Path):
+        self.name = entry["name"]
+        self.cmd = entry["cmd"]
+        self.env = entry.get("env")
+        self.adapter = ADAPTERS[entry["adapter"]]
+        self.host = entry.get("target", "")
+        safe = "".join(c if c.isalnum() else "-" for c in self.name)
+        self.remote = f"/tmp/bench-{safe}"
+        self.back = scratch / f"{safe}.back"
+        self.script = scratch / f"{safe}.sh"
+        self.mcp: McpStdio | None = None
 
+    def start(self) -> dict:
+        self.mcp = McpStdio(self.cmd, env=self.env)
+        return self.mcp.initialize(client_name="bench")
 
-@dataclass
-class ScenarioStats:
-    server: str
-    scenario: str
-    runs: list[ScenarioRun] = field(default_factory=list)
+    def scenario(self, name: str, turn: int) -> list[Call]:
+        do = self.adapter
+        if name in COMMANDS:
+            return [do.run(self.host, COMMANDS[name])]
+        if name == "write":
+            return [do.write(self.host, f"{self.remote}.txt", "x" * 1023 + "\n")]
+        if name == "read":
+            return [do.read(self.host, f"{self.remote}.txt")]
+        if name == "burst":
+            return [do.run(self.host, f"echo {i}") for i in range(BURST)]
+        # The script changes each time, as one that is being worked on does.
+        self.script.write_text(f"echo turn {turn}\n" + "# filler\n" * 100, newline="\n")
+        self.back.unlink(missing_ok=True)
+        there, result = f"{self.remote}.sh", f"{self.remote}.out"
+        return do.round_trip(
+            self.host, str(self.script), there, f"sh {there} > {result}", result, str(self.back)
+        )
 
-    def stats(self) -> dict[str, float]:
-        ok = [r for r in self.runs if r.error is None]
-        if not ok:
-            return {
-                "n_ok": 0,
-                "n_err": len(self.runs),
-                "ms_p50": -1,
-                "ms_p95": -1,
-                "ms_min": -1,
-                "ms_max": -1,
-                "ms_mean": -1,
-                "ms_stdev": -1,
-                "chars_p50": -1,
-                "chars_p95": -1,
-                "chars_max": -1,
-            }
-        ms = sorted(r.ms for r in ok)
-        chars = sorted(r.chars for r in ok)
+    def play(self, name: str, turn: int) -> dict:
+        assert self.mcp is not None
+        calls = self.scenario(name, turn)
+        start = time.perf_counter()
+        if name == "burst":
+            ids = [
+                self.mcp.send("tools/call", {"name": tool, "arguments": args})
+                for tool, args in calls
+            ]
+            done = [self.mcp.answer(i) for i in ids]
+        else:
+            done = [self.mcp.call(tool, args) for tool, args in calls]
+        ms = (time.perf_counter() - start) * 1000
+        error = next((d.text or "failed" for d in done if d.failed and name != "missing"), "")
+        if name == "round trip" and not error:
+            text = self.back.read_text() if self.back.exists() else ""
+            error = "" if text == f"turn {turn}\n" else f"brought back {text!r}"
+        if name == "burst" and not error:
+            wrong = [i for i, d in enumerate(done) if str(i) not in d.text]
+            error = f"wrong answers: {wrong}" if wrong else ""
         return {
-            "n_ok": len(ok),
-            "n_err": len(self.runs) - len(ok),
-            "ms_p50": ms[len(ms) // 2],
-            "ms_p95": ms[min(len(ms) - 1, int(len(ms) * 0.95))],
-            "ms_min": ms[0],
-            "ms_max": ms[-1],
-            "ms_mean": statistics.mean(ms),
-            "ms_stdev": statistics.stdev(ms) if len(ms) > 1 else 0.0,
-            "chars_p50": chars[len(chars) // 2],
-            "chars_p95": chars[min(len(chars) - 1, int(len(chars) * 0.95))],
-            "chars_max": chars[-1],
+            "ms": ms,
+            "calls": len(calls),
+            "sent": sum(size(json.dumps(args, ensure_ascii=False)) for _, args in calls),
+            "got": sum(size(d.text) for d in done),
+            "error": error,
         }
 
-
-SCENARIOS = [
-    # (key, description, kind, args)
-    ("exec_trivial", "exec 'echo ok'", "exec", ("echo ok", 5)),
-    ("exec_uname", "exec 'uname -a; whoami; pwd'", "exec", ("uname -a; whoami; pwd", 5)),
-    ("exec_seq5000", "exec 'seq 1 5000' (~28 KB)", "exec", ("seq 1 5000", 10)),
-    ("exec_lsetc", "exec 'ls -la /etc | head -100'", "exec", ("ls -la /etc | head -100", 10)),
-    ("exec_stderr", "exec 'ls /nonexistent'", "exec", ("ls /nonexistent", 5)),
-    ("exec_pipe", "exec 'cat /etc/passwd | wc -l'", "exec", ("cat /etc/passwd | wc -l", 5)),
-    ("write_1k", "write 1 KB file", "write", ("1k",)),
-    ("read_1k", "read 1 KB file", "read", ("1k",)),
-]
-
-
-def bench_remote_path(spec: ServerSpec) -> str:
-    safe = "".join(c if c.isalnum() or c in "-_" else "-" for c in spec.name)
-    return f"/tmp/bench-{safe}.txt"
+    def used(self) -> tuple[float, float] | None:
+        """Peak memory in MB and CPU time in ms, where /proc says them."""
+        assert self.mcp is not None
+        proc = Path(f"/proc/{self.mcp.proc.pid}")
+        try:
+            status = (proc / "status").read_text().splitlines()
+            ticks = (proc / "stat").read_text().rsplit(")", 1)[1].split()
+        except OSError:
+            return None
+        peak = next((line for line in status if line.startswith("VmHWM")), None)
+        if peak is None:  # it has died
+            return None
+        cpu = (int(ticks[11]) + int(ticks[12])) / os.sysconf("SC_CLK_TCK") * 1000
+        return int(peak.split()[1]) / 1024, cpu
 
 
-def scenario_call(spec: ServerSpec, key: str) -> tuple[str, dict, int] | None:
-    """Build (tool, args, client_timeout_s) for one scenario against one server."""
-    _, _, kind, args = next(s for s in SCENARIOS if s[0] == key)
-    if kind == "exec":
-        cmd, timeout = args
-        built = spec.adapter.exec_call(spec.target, cmd, timeout)
-        return (*built, timeout + 10) if built else None
-    if kind == "write":
-        content = "x" * (1024 if args[0] == "1k" else 8192)
-        built = spec.adapter.write_call(spec.target, bench_remote_path(spec), content)
-        return (*built, 15) if built else None
-    if kind == "read":
-        built = spec.adapter.read_call(spec.target, bench_remote_path(spec))
-        return (*built, 15) if built else None
-    raise ValueError(f"unknown scenario kind {kind}")
-
-
-def invoke_scenario(spec: ServerSpec, mcp: McpStdio, key: str, iteration: int) -> ScenarioRun:
-    built = scenario_call(spec, key)
-    if built is None:
-        return ScenarioRun(spec.name, key, iteration, -1.0, 0, error="unsupported")
-    tool, tool_args, client_timeout = built
-    res = mcp.call(tool, tool_args, timeout_s=client_timeout)
-    return ScenarioRun(
-        spec.name, key, iteration, res.elapsed_ms, res.chars, error=res.text if res.is_error else None
-    )
-
-
-def cold_start(spec: ServerSpec) -> dict:
-    samples = []
-    for _ in range(3):
-        t0 = time.perf_counter()
-        mcp = McpStdio(spec.cmd, env=spec.env)
-        mcp.initialize(client_name="bench-cold")
-        samples.append((time.perf_counter() - t0) * 1000.0)
-        mcp.close()
+def cold(server: Server, turn: int) -> dict[str, dict]:
+    """One short session: start, a first call, end."""
+    begin = time.perf_counter()
+    server.start()
+    started = time.perf_counter()
+    first = server.play("echo", turn)
+    assert server.mcp is not None
+    left = time.perf_counter()
+    server.mcp.close()
     return {
-        "server": spec.name,
-        "cold_ms_min": min(samples),
-        "cold_ms_med": sorted(samples)[len(samples) // 2],
-        "cold_ms_max": max(samples),
+        "start": {"ms": (started - begin) * 1000},
+        "first": {"ms": first["ms"], "error": first["error"]},
+        "exit": {"ms": (time.perf_counter() - left) * 1000},
     }
 
 
-def tool_surface(spec: ServerSpec) -> dict:
-    """Tool count and raw size of the tools/list payload.
-
-    Every client pays this on each session, before any work happens, so it is
-    part of the cost of choosing a server.
-    """
-    mcp = McpStdio(spec.cmd, env=spec.env)
-    try:
-        mcp.initialize(client_name="bench-discover")
-        rid = mcp.send("tools/list", {})
-        msg = mcp.recv(rid, timeout_s=15)
-        tools = msg.get("result", {}).get("tools", [])
-        return {
-            "server": spec.name,
-            "n_tools": len(tools),
-            "chars": len(json.dumps(tools, separators=(",", ":"))),
-            "names": [t["name"] for t in tools],
-        }
-    finally:
-        mcp.close()
+def surface(server: Server) -> tuple[int, int]:
+    """Tools, and the size of what each session reads about them before any work."""
+    about = server.start().get("instructions") or ""
+    assert server.mcp is not None
+    tools = server.mcp.recv(server.mcp.send("tools/list", {}))["result"]["tools"]
+    server.mcp.close()
+    return len(tools), size(about + json.dumps(tools, separators=(",", ":"), ensure_ascii=False))
 
 
-def write_csv(out_dir: Path, all_runs: list[ScenarioRun]):
-    out_dir.mkdir(parents=True, exist_ok=True)
-    csv_path = out_dir / "runs.csv"
-    with csv_path.open("w", newline="", encoding="utf-8") as f:
-        w = csv.writer(f)
-        w.writerow(["server", "scenario", "iter", "ms", "chars", "error"])
-        for r in all_runs:
-            w.writerow([r.server, r.scenario, r.iter, f"{r.ms:.2f}", r.chars, r.error or ""])
-    print(f"  wrote {csv_path}")
+def table(head: str, names: list[str], rows: list[tuple[str, list[str]]]) -> list[str]:
+    lines = [f"| {head} | " + " | ".join(names) + " |", "|---|" + "---:|" * len(names)]
+    return lines + [f"| {label} | " + " | ".join(cells) + " |" for label, cells in rows] + [""]
 
 
-def write_summary(
-    out_dir: Path,
-    cold: list[dict],
-    surfaces: list[dict],
-    stats_by_pair: dict[tuple[str, str], ScenarioStats],
-    iterations: int,
-    extra: dict | None = None,
-):
-    extra = extra or {}
-    md = ["# Benchmark", ""]
-    md.append(f"- iterations per scenario: **{iterations}**")
-    md.append(f"- target: {extra.get('target', '?')}")
-    md.append(f"- bench client: {extra.get('bench_host', 'localhost')}")
-    md.append("")
-
-    md.append("## Tool surface (paid once per session, before any work)")
-    md.append("")
-    md.append("| server | tools | tools/list chars |")
-    md.append("|---|---:|---:|")
-    for s in surfaces:
-        md.append(f"| {s['server']} | {s['n_tools']} | {s['chars']} |")
-    md.append("")
-
-    md.append("## Cold start (process spawn to first response)")
-    md.append("")
-    md.append("| server | min ms | median ms | max ms |")
-    md.append("|---|---:|---:|---:|")
-    for c in cold:
-        md.append(
-            f"| {c['server']} | {c['cold_ms_min']:.0f} | {c['cold_ms_med']:.0f} | {c['cold_ms_max']:.0f} |"
-        )
-    md.append("")
-
-    scenarios = [s[0] for s in SCENARIOS]
-    servers = sorted({k[0] for k in stats_by_pair})
-
-    md.append("## Latency per scenario")
-    md.append("")
-    md.append("| scenario | server | n_ok | p50 ms | p95 ms | min ms | max ms | mean ms | stdev |")
-    md.append("|---|---|---:|---:|---:|---:|---:|---:|---:|")
-    for sc in scenarios:
-        for sv in servers:
-            st = stats_by_pair.get((sv, sc))
-            if not st:
-                continue
-            s = st.stats()
-            md.append(
-                f"| {sc} | {sv} | {s['n_ok']} | {s['ms_p50']:.1f} | {s['ms_p95']:.1f} | "
-                f"{s['ms_min']:.1f} | {s['ms_max']:.1f} | {s['ms_mean']:.1f} | {s['ms_stdev']:.1f} |"
-            )
-    md.append("")
-
-    md.append("## Response size (chars)")
-    md.append("")
-    md.append("| scenario | server | p50 chars | p95 chars | max chars |")
-    md.append("|---|---|---:|---:|---:|")
-    for sc in scenarios:
-        for sv in servers:
-            st = stats_by_pair.get((sv, sc))
-            if not st:
-                continue
-            s = st.stats()
-            md.append(f"| {sc} | {sv} | {s['chars_p50']} | {s['chars_p95']} | {s['chars_max']} |")
-    md.append("")
-
-    if extra.get("token_samples"):
-        md.append("## Token counts on representative payloads")
-        md.append("")
-        md.append(f"Counted via {extra.get('token_model', '?')}.")
-        md.append("")
-        md.append("| scenario | server | chars | tokens | chars/token |")
-        md.append("|---|---|---:|---:|---:|")
-        for sample in extra["token_samples"]:
-            md.append(
-                f"| {sample['scenario']} | {sample['server']} | {sample['chars']} | "
-                f"{sample['tokens']} | {sample['ratio']:.2f} |"
-            )
-        md.append("")
-
-    summary = out_dir / "summary.md"
-    summary.write_text("\n".join(md), encoding="utf-8")
-    print(f"  wrote {summary}")
-
-
-def load_specs(path: Path) -> list[ServerSpec]:
-    raw = json.loads(path.read_text(encoding="utf-8"))
-    specs = []
-    for entry in raw:
-        adapter = ADAPTERS.get(entry["adapter"])
-        if adapter is None:
-            raise SystemExit(f"unknown adapter '{entry['adapter']}' for {entry['name']}")
-        specs.append(
-            ServerSpec(
-                name=entry["name"],
-                cmd=entry["cmd"],
-                adapter=adapter,
-                target=entry.get("target", ""),
-                env=entry.get("env"),
-            )
-        )
-    return specs
-
-
-def sample_tokens(specs: list[ServerSpec], stats_by_pair, extra: dict):
-    try:
-        from token_count import count_tokens_for_payloads
-        from token_count import provider as token_provider
-    except Exception as e:  # noqa: BLE001 - optional dependency path
-        print(f"  token_count import failed: {e}")
-        return
-    print("\n=== token sampling ===")
-    sample_data = []
-    for spec in specs:
-        mcp = McpStdio(spec.cmd, env=spec.env)
-        try:
-            mcp.initialize(client_name="bench-tok")
-            for key in (s[0] for s in SCENARIOS):
-                if (spec.name, key) not in stats_by_pair:
-                    continue
-                built = scenario_call(spec, key)
-                if built is None:
-                    continue
-                tool, tool_args, client_timeout = built
-                res = mcp.call(tool, tool_args, timeout_s=client_timeout)
-                sample_data.append({"server": spec.name, "scenario": key, "text": res.text})
-        except Exception as e:  # noqa: BLE001 - one server failing must not kill the run
-            print(f"  token sample failed for {spec.name}: {e}")
-        finally:
-            mcp.close()
-    extra["token_samples"] = count_tokens_for_payloads(sample_data)
-    extra["token_model"] = token_provider()
-
-
-def main():
+def main() -> None:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--servers", type=Path, required=True, help="JSON file describing the servers to bench")
-    parser.add_argument("--iterations", type=int, default=20)
+    parser.add_argument("--servers", type=Path, required=True, help="JSON file of the servers")
+    parser.add_argument("--iterations", type=int, default=30)
+    parser.add_argument("--sessions", type=int, default=10, help="short sessions for the cold rows")
     parser.add_argument("--output", type=Path, default=Path("results"))
-    parser.add_argument("--label", default="", help="Target description written into the summary")
-    parser.add_argument("--skip-tokens", action="store_true")
+    parser.add_argument("--label", default="", help="the machines, as the summary should name them")
     args = parser.parse_args()
 
-    specs = load_specs(args.servers)
+    scratch = tempfile.TemporaryDirectory()
+    entries = json.loads(args.servers.read_text(encoding="utf-8"))
+    servers = [Server(entry, Path(scratch.name)) for entry in entries]
+    names = [s.name for s in servers]
+    runs: list[dict] = []
+    seen: dict[tuple[str, str], list[dict]] = defaultdict(list)
+
+    def keep(server: Server, scenario: str, turn: int, result: dict) -> None:
+        row = {"server": server.name, "scenario": scenario, "iter": turn, **result}
+        runs.append(row)
+        seen[server.name, scenario].append(row)
+
+    def in_turn(turn: int) -> list[Server]:
+        shift = turn % len(servers)
+        return servers[shift:] + servers[:shift]
+
+    surfaces = {s.name: surface(s) for s in servers}
+    for turn in range(args.sessions):
+        for server in in_turn(turn):
+            for scenario, result in cold(server, turn).items():
+                keep(server, scenario, turn, result)
+    for server in servers:
+        server.start()
+        server.play("echo", 0)
+    scenarios = [name for name in LABELS if name not in ("start", "first", "exit")]
+    for turn in range(args.iterations):
+        for scenario in scenarios:
+            for server in in_turn(turn):
+                try:
+                    keep(server, scenario, turn, server.play(scenario, turn))
+                except Exception as e:  # noqa: BLE001 - one server failing leaves the others
+                    keep(server, scenario, turn, {"ms": -1, "error": repr(e)})
+    used = {s.name: s.used() for s in servers}
+    calls = {n: 1 + sum(r.get("calls", 0) for r in runs if r["server"] == n) for n in names}
+    for server in servers:
+        assert server.mcp is not None
+        server.mcp.close()
+
+    def cell(name: str, scenario: str, key: str) -> str:
+        good = sorted(r[key] for r in seen[name, scenario] if not r.get("error"))
+        if not good:
+            return "failed"
+        shown = f"{statistics.median(good):.1f}" if key == "ms" else f"{good[len(good) // 2]}"
+        if key == "ms":
+            shown += f" ({good[min(len(good) - 1, int(len(good) * 0.95))]:.1f})"
+        bad = len(seen[name, scenario]) - len(good)
+        return shown + (f", {bad} failed" if bad else "")
+
+    out = ["# Benchmark", ""]
+    out += [f"{args.iterations} iterations, {args.sessions} short sessions. {args.label}".strip(), ""]
+    out += ["## Time, median ms (95th percentile)", ""]
+    out += table("", names, [(LABELS[s], [cell(n, s, "ms") for n in names]) for s in LABELS])
+    if all(used.values()):
+        out += [f"## Cost of that run for the server, {max(calls.values())} calls at most", ""]
+        out += table(
+            "",
+            names,
+            [
+                ("peak memory, MB", [f"{used[n][0]:.0f}" for n in names]),
+                ("CPU per call, ms", [f"{used[n][1] / calls[n]:.2f}" for n in names]),
+            ],
+        )
+    out += [f"## Size, {UNIT}", ""]
+    rows = [
+        ("tools", [str(surfaces[n][0]) for n in names]),
+        ("their description, read by each session", [str(surfaces[n][1]) for n in names]),
+    ]
+    for s in scenarios:
+        rows.append((LABELS[s] + ", sent", [cell(n, s, "sent") for n in names]))
+        rows.append((LABELS[s] + ", received", [cell(n, s, "got") for n in names]))
+    out += table("", names, rows)
+    text = "\n".join(out)
+
     args.output.mkdir(parents=True, exist_ok=True)
-
-    print("=== tool surface ===")
-    surfaces = []
-    for spec in specs:
-        try:
-            s = tool_surface(spec)
-            print(f"  {spec.name}: {s['n_tools']} tools, {s['chars']} chars")
-            surfaces.append(s)
-        except Exception as e:  # noqa: BLE001
-            print(f"  {spec.name}: discovery FAILED - {e}")
-
-    print("\n=== cold start ===")
-    cold = []
-    for spec in specs:
-        try:
-            c = cold_start(spec)
-            print(
-                f"  {spec.name}: median {c['cold_ms_med']:.0f} ms "
-                f"(min {c['cold_ms_min']:.0f}, max {c['cold_ms_max']:.0f})"
-            )
-            cold.append(c)
-        except Exception as e:  # noqa: BLE001
-            print(f"  {spec.name}: cold start FAILED - {e}")
-            cold.append({"server": spec.name, "cold_ms_min": -1, "cold_ms_med": -1, "cold_ms_max": -1})
-
-    print(f"\n=== {args.iterations} iterations per scenario ===")
-    all_runs: list[ScenarioRun] = []
-    stats_by_pair: dict[tuple[str, str], ScenarioStats] = {}
-    for spec in specs:
-        print(f"\n--- {spec.name} (target={spec.target or 'from cmdline'}) ---")
-        mcp = McpStdio(spec.cmd, env=spec.env)
-        try:
-            mcp.initialize(client_name="bench")
-            for key in (s[0] for s in SCENARIOS):
-                t0 = time.perf_counter()
-                stats = ScenarioStats(server=spec.name, scenario=key)
-                for i in range(args.iterations):
-                    try:
-                        stats.runs.append(invoke_scenario(spec, mcp, key, i))
-                    except Exception as e:  # noqa: BLE001
-                        stats.runs.append(ScenarioRun(spec.name, key, i, -1.0, 0, error=str(e)))
-                elapsed = time.perf_counter() - t0
-                all_runs.extend(stats.runs)
-                stats_by_pair[(spec.name, key)] = stats
-                s = stats.stats()
-                print(
-                    f"  {key:18s} n_ok={s['n_ok']:2d} n_err={s['n_err']:2d} "
-                    f"p50={s['ms_p50']:7.1f} p95={s['ms_p95']:7.1f}  "
-                    f"chars_p50={s['chars_p50']}  ({elapsed:.1f}s)"
-                )
-        finally:
-            mcp.close()
-
-    write_csv(args.output, all_runs)
-
-    extra = {"target": args.label, "bench_host": os.environ.get("BENCH_HOST", "")}
-    if not args.skip_tokens and (
-        os.environ.get("BENCH_TOKEN_API_KEY") or os.environ.get("OPENROUTER_API_KEY")
-    ):
-        sample_tokens(specs, stats_by_pair, extra)
-
-    write_summary(args.output, cold, surfaces, stats_by_pair, args.iterations, extra)
-    print("\n[DONE]")
+    (args.output / "summary.md").write_text(text, encoding="utf-8", newline="\n")
+    with (args.output / "runs.csv").open("w", newline="", encoding="utf-8") as f:
+        fields = ["server", "scenario", "iter", "ms", "calls", "sent", "got", "error"]
+        writer = csv.DictWriter(f, fields, restval="", lineterminator="\n")
+        writer.writeheader()
+        writer.writerows({**r, "ms": f"{r['ms']:.2f}"} for r in runs)
+    print(text)
+    scratch.cleanup()
 
 
 if __name__ == "__main__":

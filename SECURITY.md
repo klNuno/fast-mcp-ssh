@@ -14,26 +14,33 @@ fast-mcp-ssh hands an SSH connection to a large language model. Treat the model
 as an untrusted, occasionally confused caller that is nonetheless allowed to run
 commands you authorized it to run.
 
-What the server does defend against:
+What it does defend against:
 
-- Command patterns matched before any SSH packet leaves the machine
-  (`deny_patterns` refuse outright, `confirm_patterns` require a user
-  confirmation through MCP elicitation, and a client that cannot elicit is
-  denied).
-- Host-key pinning, TOFU by default, with `strict` and per-host fingerprint
-  modes.
-- Path-based refusal of well-known credential files over SFTP.
-- Per-host `read_only`, `allowed_tools` and rate limits.
+- Commands matched before anything is sent, with the `stdin` of those that
+  start a shell. A deny pattern refuses outright. A confirm pattern asks the
+  user through MCP elicitation, and a client that cannot ask is refused.
+- A host key that changes. Keys are pinned on first use by default, with
+  `strict` and per-host fingerprint modes.
+- Copies of well-known credential files, on both sides, once every symlink on
+  the way is followed. The files of the server itself (config, keys, audit log)
+  never move.
+- Writes on a host marked `read_only`, as far as a pattern can tell one.
 
 What it does not defend against, by design:
 
 - A determined model that wants to bypass a regex guard will succeed. Shell
-  quoting, `$IFS`, base64, `bash -c` and shell functions defined earlier in a
-  persistent PTY all defeat pattern matching. Guards are a speed bump against
-  accidents, not a security boundary against an adversary. The boundary is the
-  remote account's own permissions, `read_only`, and `allowed_tools`.
+  quoting, `$IFS`, base64, a script copied first and run next, or the input of
+  `python3` all defeat pattern matching. What a script pipes into
+  `fast-mcp-ssh exec` is not read either. Guards are a speed bump against
+  accidents, not a security boundary against an adversary. The boundary is what
+  the remote account may do.
 - Anything the remote account can already do. Give the server an account scoped
-  to what the model should be able to reach.
+  to what the model should be able to reach. `user@host` goes through `setpriv`
+  or `su` when the config logs in as root, and through `sudo -n` otherwise, so
+  `sudoers` decides what it opens.
+- Other programs of the same user on your machine. They can read `hosts.toml`
+  and the keys, and use the socket of `fast-mcp-ssh hub`, which only that user
+  can open.
 
 ## Deliberate omissions
 

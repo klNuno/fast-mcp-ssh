@@ -1,115 +1,99 @@
-//! Local TCP -> remote TCP port forwarding tunneled through an SSH session.
-//!
-//! `start()` binds a `127.0.0.1:<local_port>` listener and, for each
-//! accepted connection, opens an SSH `direct-tcpip` channel and proxies
-//! bytes in both directions until either side closes. The returned
-//! `ForwardHandle` aborts the listener (and thereby any new accepts) when
-//! `stop()` is called. In-flight connections are left to drain naturally so
-//! the user doesn't get a hard RST mid-transfer.
+//! A port of this machine that leads to one a host can reach.
 
 use std::net::SocketAddr;
 use std::sync::Arc;
 
-use tokio::io::AsyncWriteExt;
 use tokio::net::TcpListener;
-use tokio::task::{AbortHandle, JoinHandle};
 
-use crate::errors::{Result, SshError};
-use crate::session::Session;
+use crate::client::Client;
+use crate::engine::proto::Request;
+use crate::error::{Error, Result};
 
-pub struct ForwardHandle {
-    pub host_alias: String,
-    pub bound_addr: SocketAddr,
-    pub remote_host: String,
-    pub remote_port: u16,
-    abort: AbortHandle,
+const BUFFER: usize = 64 * 1024;
+
+pub struct Forward {
+    pub local: SocketAddr,
+    listener: TcpListener,
+    client: Arc<Client>,
+    request: Request,
 }
 
-impl ForwardHandle {
-    pub fn stop(self) {
-        self.abort.abort();
-    }
-}
-
-pub async fn start(
-    session: Arc<Session>,
-    host_alias: String,
-    local_port: u16,
-    remote_host: String,
-    remote_port: u16,
-) -> Result<ForwardHandle> {
-    let bind = format!("127.0.0.1:{local_port}");
-    let listener = TcpListener::bind(&bind)
+/// `to` is `5432` or `db.lan:5432`, as the host sees them.
+pub async fn open(client: Arc<Client>, host: &str, to: &str, local: u16) -> Result<Forward> {
+    let (addr, port) = split(to)?;
+    let request = Request::Tcp {
+        host: host.to_string(),
+        addr,
+        port,
+    };
+    // A first connection, to say now what would not work later.
+    client.ask(&request).await?;
+    let trouble = |e| Error::failed(format!("port {local} of this machine: {e}"));
+    let listener = TcpListener::bind(("127.0.0.1", local))
         .await
-        .map_err(|e| SshError::Other(format!("bind {bind}: {e}")))?;
-    let bound_addr = listener
-        .local_addr()
-        .map_err(|e| SshError::Other(format!("local_addr: {e}")))?;
+        .map_err(trouble)?;
+    Ok(Forward {
+        local: listener.local_addr().map_err(trouble)?,
+        listener,
+        client,
+        request,
+    })
+}
 
-    let session_for_task = Arc::clone(&session);
-    let remote_host_for_task = remote_host.clone();
-    let join: JoinHandle<()> = tokio::spawn(async move {
+impl Forward {
+    /// Serves until it is dropped.
+    pub async fn run(self) {
         loop {
-            let (mut socket, peer) = match listener.accept().await {
-                Ok(v) => v,
+            let (mut socket, _) = match self.listener.accept().await {
+                Ok(accepted) => accepted,
                 Err(e) => {
-                    tracing::warn!(?e, "forward listener accept failed");
-                    break;
+                    tracing::warn!(error = %e, "forward");
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                    continue;
                 }
             };
-            let _ = socket.set_nodelay(true);
-            let session_for_conn = Arc::clone(&session_for_task);
-            let remote_host_for_conn = remote_host_for_task.clone();
+            let (client, request) = (Arc::clone(&self.client), self.request.clone());
             tokio::spawn(async move {
-                // Count this channel against the per-host semaphore so
-                // forwards can't blow past sshd MaxSessions and starve exec.
-                let _permit = match session_for_conn.acquire_channel().await {
-                    Ok(p) => p,
-                    Err(e) => {
-                        tracing::warn!(?e, %peer, "forward: channel slot unavailable");
-                        let _ = socket.shutdown().await;
-                        return;
+                let _ = socket.set_nodelay(true);
+                match client.ask(&request).await {
+                    Ok((_, mut stream)) => {
+                        let _ = tokio::io::copy_bidirectional_with_sizes(
+                            &mut socket,
+                            &mut stream,
+                            BUFFER,
+                            BUFFER,
+                        )
+                        .await;
                     }
-                };
-                let channel = match session_for_conn
-                    .handle
-                    .channel_open_direct_tcpip(
-                        remote_host_for_conn.clone(),
-                        remote_port as u32,
-                        peer.ip().to_string(),
-                        peer.port() as u32,
-                    )
-                    .await
-                {
-                    Ok(c) => c,
-                    Err(e) => {
-                        tracing::warn!(?e, %peer, "direct-tcpip open failed");
-                        let _ = socket.shutdown().await;
-                        return;
-                    }
-                };
-                let mut stream = channel.into_stream();
-                // 64 KiB buffers match `maximum_packet_size`; the 8 KiB
-                // default would split every SSH data frame ~8x.
-                if let Err(e) = tokio::io::copy_bidirectional_with_sizes(
-                    &mut socket,
-                    &mut stream,
-                    64 * 1024,
-                    64 * 1024,
-                )
-                .await
-                {
-                    tracing::debug!(?e, %peer, "forward copy ended");
+                    Err(e) => tracing::warn!(error = %e, "forward"),
                 }
             });
         }
-    });
+    }
+}
 
-    Ok(ForwardHandle {
-        host_alias,
-        bound_addr,
-        remote_host,
-        remote_port,
-        abort: join.abort_handle(),
-    })
+fn split(to: &str) -> Result<(String, u16)> {
+    let (addr, port) = to.trim().rsplit_once(':').unwrap_or(("localhost", to));
+    let addr = addr.trim_start_matches('[').trim_end_matches(']');
+    match port.trim().parse() {
+        Ok(port) if port > 0 && !addr.is_empty() => Ok((addr.to_string(), port)),
+        _ => Err(Error::usage(format!(
+            "`to` is \"port\" or \"address:port\", not \"{to}\""
+        ))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_bare_port_is_on_the_host_itself() {
+        assert_eq!(split("5432").unwrap(), ("localhost".into(), 5432));
+        assert_eq!(split("db.lan:80").unwrap(), ("db.lan".into(), 80));
+        assert_eq!(split("[::1]:80").unwrap(), ("::1".into(), 80));
+        for wrong in ["", "db", "db:", "db:0", "db:99999", ":80"] {
+            assert!(split(wrong).is_err(), "{wrong}");
+        }
+    }
 }

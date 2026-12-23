@@ -1,4 +1,4 @@
-"""MCP stdio client used by both the provisioning helper and bench.py."""
+"""MCP stdio client of bench.py and scripts/smoke.py."""
 from __future__ import annotations
 
 import io
@@ -6,31 +6,24 @@ import json
 import os
 import subprocess
 import threading
-import time
 from dataclasses import dataclass
 from typing import Any
 
 
 @dataclass
-class CallResult:
-    request_id: int
-    elapsed_ms: float
+class Answer:
     response: dict[str, Any]
-    chars: int
 
     @property
-    def is_error(self) -> bool:
-        return "error" in self.response
+    def failed(self) -> bool:
+        return "error" in self.response or bool(self.response["result"].get("isError"))
 
     @property
     def text(self) -> str:
-        if self.is_error:
+        if "error" in self.response:
             return self.response["error"].get("message", "")
-        contents = self.response.get("result", {}).get("content", [])
-        for c in contents:
-            if c.get("type") == "text":
-                return c.get("text", "")
-        return ""
+        blocks = self.response["result"].get("content", [])
+        return "\n".join(b.get("text", "") for b in blocks if b.get("type") == "text")
 
 
 class McpStdio:
@@ -104,7 +97,7 @@ class McpStdio:
                 raise TimeoutError(f"id={target_id} after {timeout_s}s")
             return self._responses.pop(target_id)
 
-    def initialize(self, client_name: str = "bench") -> None:
+    def initialize(self, client_name: str = "bench") -> dict[str, Any]:
         rid = self.send(
             "initialize",
             {
@@ -113,21 +106,15 @@ class McpStdio:
                 "clientInfo": {"name": client_name, "version": "1"},
             },
         )
-        self.recv(rid, timeout_s=15)
+        about = self.recv(rid, timeout_s=15)["result"]
         self.send("notifications/initialized", notify=True)
+        return about
 
-    def call(self, name: str, args: dict[str, Any], timeout_s: float = 60.0) -> CallResult:
-        t0 = time.perf_counter()
-        rid = self.send("tools/call", {"name": name, "arguments": args})
-        msg = self.recv(rid, timeout_s=timeout_s)
-        elapsed = (time.perf_counter() - t0) * 1000.0
-        text = ""
-        contents = msg.get("result", {}).get("content", [])
-        for c in contents:
-            if c.get("type") == "text":
-                text = c.get("text", "")
-                break
-        return CallResult(rid, elapsed, msg, len(text))
+    def answer(self, request_id: int, timeout_s: float = 60.0) -> Answer:
+        return Answer(self.recv(request_id, timeout_s))
+
+    def call(self, name: str, args: dict[str, Any], timeout_s: float = 60.0) -> Answer:
+        return self.answer(self.send("tools/call", {"name": name, "arguments": args}), timeout_s)
 
     def stderr_text(self) -> str:
         return b"".join(self._stderr).decode(errors="replace")
