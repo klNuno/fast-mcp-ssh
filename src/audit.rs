@@ -220,7 +220,11 @@ fn rotate(path: &Path, max: u64, keep: usize) -> std::io::Result<()> {
     };
     let lock = std::fs::File::create(path.with_extension("log.lock"))?;
     lock.lock()?;
-    if std::fs::metadata(path)?.len() < max {
+    let size = match std::fs::metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
+        meta => meta?.len(),
+    };
+    if size < max {
         return Ok(());
     }
     if keep == 0 {
@@ -250,49 +254,72 @@ pub fn shorten(cmd: &str, max: usize) -> Cow<'_, str> {
 /// `curl -u me:SECRET`, `--password=`, `TOKEN=`, `https://me:SECRET@box`. Best
 /// effort.
 fn scrub(text: Cow<'_, str>) -> Cow<'_, str> {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    let re = RE.get_or_init(|| {
+    static RE: OnceLock<([[Regex; 2]; 2], Regex)> = OnceLock::new();
+    let (options, anywhere) = RE.get_or_init(|| {
+        let regex = |pattern: String| Regex::new(&pattern).expect("scrub pattern compiles");
         // A value: quoted, or up to the next blank.
         let value = r#"('[^']*' | "[^"]*" | [^\s'"|;&]+)"#;
         let name = "(?:password|passwd|_pwd|passphrase|token|secret \
                     |(?:api|access|private|secret)[-_]?key)";
         // Around a name or a value in JSON, itself in quotes or not.
         let quotes = r#"[\\"']*"#;
+        // The arguments of one command, on several lines or not.
+        let args = r#"(?: [\\`]\n | '[^']*' | "[^"]*" | [^|;&\n] )*"#;
+        // `-p` means a password for these programs only: `git rev-parse`,
+        // `mkdir -p` and `ssh -p 22` are not theirs.
+        let options = [
+            [
+                format!(r"(?ix) \b(?:mysql|mariadb)[a-z-]*\b {args}"),
+                format!(r"(?ix) \s -p {value}"),
+            ],
+            [
+                format!(r"(?ix) \bcurl\b {args}"),
+                format!(r"(?ix) \s (?: -[a-z]*u | --(?:proxy-)?user[=\s] ) \s* {value}"),
+            ],
+        ];
         // One group in each case: what to hide.
-        Regex::new(&format!(
+        let anywhere = format!(
             r#"(?ix)
-            # `-p` means a password for these programs only: `git rev-parse`,
-            # `mkdir -p` and `ssh -p 22` are not theirs.
-            \b(?:mysql|mariadb)[a-z-]*\b [^|;&\n]*? \s -p {value}
-            | \bsshpass\s+ -p\s* {value}
-            | \bcurl\b [^|;&\n]*? \s (?: -[a-z]*u | --(?:proxy-)?user[=\s] ) \s* {value}
+              \bsshpass\s+ -p\s* {value}
             | --[a-z-]*{name} [=\s]\s* {value}
             | {name} {quotes} \s*[=:]\s* \\* {value}
-            | Authorization {quotes} \s*[=:]\s* {quotes} ([^'"\n]+)
+            | Authorization {quotes} \s*[=:]\s* {quotes} ([^\s'"][^'"\n]*)
             | Bearer\s+ ([^\s'"]+)
             | (?-i: \b (?:[A-Z][A-Z0-9_]*_KEY(?:_BASE)? | (?:[A-Z][A-Z0-9_]*_)?PASS) ) = {value}
             | ://[^\s/@:'"]*: ([^\s/@'"]+) @
             | \b((?:gh[pousr]_|github_pat_|glpat-)[a-z0-9_-]{{10,}})
             "#
-        ))
-        .expect("scrub pattern compiles")
+        );
+        (options.map(|pair| pair.map(regex)), regex(anywhere))
     });
-    if !re.is_match(&text) {
-        return text;
+    let mut text = text;
+    for [command, option] in options {
+        if command.is_match(&text) {
+            let hidden = command.replace_all(&text, |found: &Captures<'_>| {
+                hide(option, &found[0]).into_owned()
+            });
+            text = Cow::Owned(hidden.into_owned());
+        }
     }
-    let hidden = re.replace_all(&text, |found: &Captures<'_>| {
+    if anywhere.is_match(&text) {
+        text = Cow::Owned(hide(anywhere, &text).into_owned());
+    }
+    text
+}
+
+/// Replaces what the group of each match holds.
+fn hide<'t>(secrets: &Regex, text: &'t str) -> Cow<'t, str> {
+    secrets.replace_all(text, |found: &Captures<'_>| {
         let mut groups = found.iter().flatten();
         match (groups.next(), groups.next()) {
             (Some(all), Some(secret)) => {
                 let before = &all.as_str()[..secret.start() - all.start()];
                 let after = &all.as_str()[secret.end() - all.start()..];
-                // There can be another one on the way.
-                format!("{}[REDACTED]{after}", scrub(Cow::Borrowed(before)))
+                format!("{before}[REDACTED]{after}")
             }
             _ => "[REDACTED]".to_string(),
         }
-    });
-    Cow::Owned(hidden.into_owned())
+    })
 }
 
 #[cfg(test)]
@@ -349,6 +376,11 @@ mod tests {
             (r#"curl -d "{\"password\": \"hunter2\"}" x"#, "hunter2"),
             (r#"curl -d '{"Authorization": "hunter2"}' x"#, "hunter2"),
             ("iwr x -Headers @{Authorization='Basic hunter2'}", "hunter2"),
+            ("curl -u bob:hunter1 -u al:hunter2 https://api/", "hunter"),
+            ("mysql -phunter1 -phunter2 -e x", "hunter"),
+            ("curl 'https://api/?a=1&b=2' -u bob:hunter2", "hunter2"),
+            ("curl -s \\\n  -u bob:hunter2 https://api/", "hunter2"),
+            ("docker exec mysql curl -u bob:hunter2 http://x", "hunter2"),
         ] {
             let out = scrubbed(cmd);
             assert!(!out.contains(secret), "{cmd} -> {out}");
@@ -382,6 +414,10 @@ mod tests {
         assert_eq!(
             scrubbed("git clone https://bob:x@git.example/a b"),
             "git clone https://bob:[REDACTED]@git.example/a b"
+        );
+        assert_eq!(
+            scrubbed("curl -H 'Authorization: Basic x' https://api/"),
+            "curl -H 'Authorization: [REDACTED]' https://api/"
         );
     }
 
@@ -481,6 +517,12 @@ mod tests {
             }
         }
         assert_eq!(seen, 400);
+    }
+
+    #[test]
+    fn a_log_that_another_process_has_just_moved_is_fine() {
+        let dir = tempfile::tempdir().unwrap();
+        rotate(&dir.path().join("audit.log"), 1, 3).unwrap();
     }
 
     #[test]
