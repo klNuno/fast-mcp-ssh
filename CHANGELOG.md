@@ -35,6 +35,8 @@ works as it is. The tools do not: the README has a table of what replaces what.
 - `hosts.toml` is read again when it changes. A file that no longer loads
   leaves the previous one in use.
 - `truncate_bytes` defaults to 16 KB and `max_connections_per_host` to 8.
+- The audit log also has the folder, the shell and the size of the input, and
+  hides more kinds of credentials.
 - A session takes less than half the memory it did.
 - A login goes on when the call that asked for it is given up, and a host that
   is down fails all the calls that wait for it at once.
@@ -47,6 +49,11 @@ works as it is. The tools do not: the README has a table of what replaces what.
 - The program ends as soon as its client leaves. It could take several seconds.
 - Output of Windows programs in UTF-16 or in the console code page is read as
   such, and PowerShell errors are text, not CLIXML.
+- An RSA key held by an ssh-agent logs in to hosts that refuse SHA-1.
+- A local path is judged by where its links lead even if several of its folders
+  do not exist yet.
+- In `~/.ssh/config`, the lines after an `Include` still belong to the `Host`
+  they stand in.
 
 ### Removed
 

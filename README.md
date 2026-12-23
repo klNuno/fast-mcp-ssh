@@ -101,11 +101,13 @@ Their descriptions name your hosts, so an agent has nothing to look up first.
 | `get` | `{"remote": "local"}`, once it has ended, even badly. With `""` the text or the image is shown |
 | `stdin` | Input of the command. With `cat > file`, it writes a file |
 | `shell` | What runs the command instead of the login shell: `python3`, `powershell`, `psql app`, `docker exec -i web sh` |
-| `timeout` | Seconds to wait before the command becomes a job, 120 by default |
+| `timeout` | Seconds to wait before the command becomes a job. By default 120, or 50 for a client that does not follow progress |
 | `background` | Do not wait |
 
 Copies of folders send only what changed. A file replaces the old one in one
-step, once it is whole.
+step, once it is whole. A link to a file is copied as that file. Links to
+folders, what a guard protects and names the other side cannot have stay
+behind, and the answer lists them.
 
 What an answer looks like when there is more to say than the output:
 
@@ -120,7 +122,8 @@ ls: cannot access '/nope': No such file or directory
 ```
 
 A client that follows progress hears of a long call every few seconds. Claude
-Code then keeps it open, for hours if needed.
+Code then keeps it open, for hours if needed. The end of a job can be asked for
+again for ten minutes, in case the answer got lost.
 
 ## From a script
 
@@ -179,6 +182,7 @@ start to the next, so the prompt cache of a client keeps hitting.
 
 `deny` rules refuse a command, `confirm` rules ask the user first, and a client
 that cannot ask is refused. `read_only = true` blocks what looks like a write.
+A script given to a shell through `stdin` is read like a command.
 
 Copies are checked on both sides, once every symlink is followed: remote keys,
 shadow files and cloud credentials, local writes to `~/.bashrc` or to an

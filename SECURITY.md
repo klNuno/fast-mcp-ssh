@@ -16,9 +16,9 @@ commands you authorized it to run.
 
 What it does defend against:
 
-- Commands matched before anything is sent. A deny pattern refuses outright. A
-  confirm pattern asks the user through MCP elicitation, and a client that
-  cannot ask is refused.
+- Commands matched before anything is sent, with the `stdin` of those that
+  start a shell. A deny pattern refuses outright. A confirm pattern asks the
+  user through MCP elicitation, and a client that cannot ask is refused.
 - A host key that changes. Keys are pinned on first use by default, with
   `strict` and per-host fingerprint modes.
 - Copies of well-known credential files, on both sides, once every symlink on
@@ -29,9 +29,11 @@ What it does defend against:
 What it does not defend against, by design:
 
 - A determined model that wants to bypass a regex guard will succeed. Shell
-  quoting, `$IFS`, base64, or a script copied first and run next all defeat
-  pattern matching. Guards are a speed bump against accidents, not a security
-  boundary against an adversary. The boundary is what the remote account may do.
+  quoting, `$IFS`, base64, a script copied first and run next, or the input of
+  `python3` all defeat pattern matching. What a script pipes into
+  `fast-mcp-ssh exec` is not read either. Guards are a speed bump against
+  accidents, not a security boundary against an adversary. The boundary is what
+  the remote account may do.
 - Anything the remote account can already do. Give the server an account scoped
   to what the model should be able to reach. `user@host` goes through `setpriv`
   or `su` when the config logs in as root, and through `sudo -n` otherwise, so
