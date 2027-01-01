@@ -29,8 +29,8 @@ path = "src/main.rs"
 
 [dependencies]
 rmcp = { version = "3.15", default-features = false, features = ["server", "transport-io", "elicitation"] }
-# russh 0.66 gates previously built-in algorithms and encrypted keys behind features.
-russh = { version = "0.66", default-features = false, features = [
+# Since 0.66, russh gates previously built-in algorithms and encrypted keys behind features.
+russh = { version = "0.67", default-features = false, features = [
     "ring",
     "cipher-aes-cbc", "cipher-aes-ctr", "cipher-aes-gcm",
     "kex-dh", "kex-ecdh", "kex-mlkem",

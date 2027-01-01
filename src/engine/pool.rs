@@ -123,8 +123,9 @@ pub enum Open<'a> {
     Tcp(&'a str, u16),
 }
 
-/// What a channel does to its connection: one that is not read holds up all
-/// the others, because russh then stops reading for them too.
+/// What a channel does to its connection: one that is not read while its input
+/// goes on can hold up all the others. Window messages fill its queue, and russh
+/// then stops reading for them too.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Load {
     /// Never does: these share.
