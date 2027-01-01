@@ -42,7 +42,7 @@ const BUFFER: usize = 256 * 1024;
 /// How long an SFTP server has to end once its client has left.
 const SFTP_GRACE: Duration = Duration::from_secs(2);
 /// A client of an SFTP server always reads, unless it is suspended. It would
-/// hold up all that shares the connection.
+/// keep its place on the connection, and the server on the host, for ever.
 const SFTP_STALL: Duration = Duration::from_secs(20);
 
 pub struct Engine {
