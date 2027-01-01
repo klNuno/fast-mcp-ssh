@@ -26,8 +26,8 @@ const LAST_GRACE: Duration = Duration::from_millis(300);
 /// A command that has exited while a process it left behind keeps its output
 /// open is over for its caller after this much silence.
 const QUIET: Duration = Duration::from_millis(400);
-/// Most of the log sent in one frame.
-const PIECE: usize = 64 * 1024;
+/// Most of what a client is sent at once, from the log or as it comes.
+pub const PIECE: usize = 64 * 1024;
 
 pub struct Job {
     pub id: String,
@@ -366,20 +366,25 @@ pub async fn run(
     drop(lease);
 }
 
-async fn output(job: &Job, sink: &Sink, source: Source, data: Bytes) {
+async fn output(job: &Job, sink: &Sink, source: Source, mut data: Bytes) {
     let client = match sink {
         Sink::Log => return job.print(source, &data),
         Sink::Client(client) => client,
     };
     let event = match source {
-        Source::Stdout => Event::Stdout(data),
-        Source::Stderr => Event::Stderr(data),
+        Source::Stdout => Event::Stdout,
+        Source::Stderr => Event::Stderr,
     };
-    // The host is told to wait by leaving what it sends unread.
-    tokio::select! {
-        biased;
-        _ = client.send(event) => {}
-        () = job.stop.cancelled() => {}
+    // russh gives all that waited as one piece, up to the whole window, and
+    // the queue of a slow client would hold many of those.
+    while !data.is_empty() {
+        let piece = data.split_to(data.len().min(PIECE));
+        // The host is told to wait by leaving what it sends unread.
+        tokio::select! {
+            biased;
+            sent = client.send(event(piece)) => if sent.is_err() { return },
+            () = job.stop.cancelled() => return,
+        }
     }
 }
 
@@ -723,6 +728,28 @@ mod tests {
         stopped.await.unwrap();
         drop((r, orders));
         assert_eq!(follower.await.unwrap(), Left::Gone);
+    }
+
+    #[tokio::test]
+    async fn a_slow_client_is_given_small_pieces() {
+        let job = job(1 << 20);
+        let (client, mut events) = mpsc::channel(1);
+        let sink = Sink::Client(client);
+        let sent: Vec<u8> = (0..1_000_000u32).map(|i| i as u8).collect();
+        let data = Bytes::from(sent.clone());
+        let sending = tokio::spawn(async move {
+            output(&job, &sink, Source::Stdout, data).await;
+        });
+        let mut got = Vec::new();
+        while let Some(event) = events.recv().await {
+            let Event::Stdout(piece) = event else {
+                panic!("not stdout");
+            };
+            assert!(piece.len() <= PIECE, "{}", piece.len());
+            got.extend_from_slice(&piece);
+        }
+        sending.await.unwrap();
+        assert!(got == sent);
     }
 
     #[tokio::test]

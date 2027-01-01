@@ -186,11 +186,10 @@ struct Old {
 impl Old {
     /// Its port.
     fn start(key: &Path, left: usize) -> u16 {
-        let config = Arc::new(server::Config {
-            server_id: SshId::Standard("SSH-2.0-OpenSSH_7.4".into()),
-            keys: vec![load_secret_key(key, None).unwrap()],
-            ..Default::default()
-        });
+        let mut config = server::Config::default();
+        config.server_id = SshId::Standard("SSH-2.0-OpenSSH_7.4".into());
+        config.keys = vec![load_secret_key(key, None).unwrap()];
+        let config = Arc::new(config);
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         listener.set_nonblocking(true).unwrap();
@@ -1091,6 +1090,24 @@ fn guards_speak_before_the_host() {
     assert_eq!(
         (&line("cat")["cwd"], &line("cat")["bytes_in"]),
         (&json!("/"), &json!(harm.len()))
+    );
+}
+
+#[test]
+fn a_host_that_only_takes_large_groups_and_renews_its_keys() {
+    let settings = format!(
+        "KexAlgorithms diffie-hellman-group16-sha512\nRekeyLimit 1M\nLogLevel DEBUG1\n{SFTP}"
+    );
+    let Some(host) = Host::with("", &settings) else {
+        return;
+    };
+    let done = host.cli(&["exec", "box", "head -c 3000000 /dev/zero"], b"");
+    assert!(done.status.success(), "{done:?}");
+    assert_eq!(done.stdout.len(), 3_000_000);
+    let log = host.log();
+    assert!(
+        log.matches("SSH2_MSG_NEWKEYS received").count() > 1,
+        "{log}"
     );
 }
 

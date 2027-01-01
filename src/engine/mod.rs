@@ -345,8 +345,11 @@ async fn join_sftp(stream: impl Io, channel: Channel<Msg>, mut lease: Lease) -> 
         while let Some(message) = from_host.wait().await {
             match message {
                 ChannelMsg::Data { data } => {
-                    let sending = to_client.write_all(&data);
-                    tokio::time::timeout(SFTP_STALL, sending).await??;
+                    // russh gives all that waited as one piece.
+                    for piece in data.chunks(job::PIECE) {
+                        let sending = to_client.write_all(piece);
+                        tokio::time::timeout(SFTP_STALL, sending).await??;
+                    }
                 }
                 ChannelMsg::Failure | ChannelMsg::Eof | ChannelMsg::Close => break,
                 _ => {}

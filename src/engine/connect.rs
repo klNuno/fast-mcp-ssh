@@ -9,7 +9,7 @@ use std::time::Duration;
 use russh::client::{self, Handle};
 use russh::keys::ssh_key::{Algorithm, EcdsaCurve, HashAlg};
 use russh::keys::{PrivateKeyWithHashAlg, load_secret_key};
-use russh::{Names, Preferred};
+use russh::{Names, kex};
 use zeroize::Zeroizing;
 
 use crate::config::{AuthMethod, Defaults, Host, StrictHostKey};
@@ -24,8 +24,8 @@ const WINDOW: u32 = 8 * 1024 * 1024;
 /// For `password_command`: a vault may have to start first.
 const PASSWORD_LIMIT: Duration = Duration::from_secs(60);
 
-/// `Preferred::DEFAULT` without `ssh-rsa`, whose signatures are SHA-1. RSA
-/// host keys still work through rsa-sha2.
+/// russh's default without `ssh-rsa`, whose signatures are SHA-1. RSA host keys
+/// still work through rsa-sha2.
 const KEY_ALGORITHMS: &[Algorithm] = &[
     Algorithm::Ed25519,
     Algorithm::Ecdsa {
@@ -43,6 +43,24 @@ const KEY_ALGORITHMS: &[Algorithm] = &[
     Algorithm::Rsa {
         hash: Some(HashAlg::Sha256),
     },
+];
+
+/// russh's default with groups 15 to 18, where russh 0.66 had them. 0.67 left
+/// them out for what they cost a server, and some hosts take nothing else.
+const KEY_EXCHANGES: &[kex::Name] = &[
+    kex::MLKEM768X25519_SHA256,
+    kex::CURVE25519,
+    kex::CURVE25519_PRE_RFC_8731,
+    kex::DH_GEX_SHA256,
+    kex::DH_G18_SHA512,
+    kex::DH_G17_SHA512,
+    kex::DH_G16_SHA512,
+    kex::DH_G15_SHA512,
+    kex::DH_G14_SHA256,
+    kex::EXTENSION_SUPPORT_AS_CLIENT,
+    kex::EXTENSION_SUPPORT_AS_SERVER,
+    kex::EXTENSION_OPENSSH_STRICT_KEX_AS_CLIENT,
+    kex::EXTENSION_OPENSSH_STRICT_KEX_AS_SERVER,
 ];
 
 /// What the handler learns during the handshake and russh does not hand back.
@@ -150,19 +168,16 @@ pub struct Login {
 }
 
 pub fn client_config(cfg: &Defaults) -> Arc<client::Config> {
-    Arc::new(client::Config {
-        inactivity_timeout: Some(Duration::from_secs(300)),
-        keepalive_interval: Some(cfg.keepalive.0),
-        keepalive_max: 3,
-        maximum_packet_size: MAX_PACKET,
-        window_size: WINDOW,
-        nodelay: true,
-        preferred: Preferred {
-            key: Cow::Borrowed(KEY_ALGORITHMS),
-            ..Preferred::DEFAULT
-        },
-        ..Default::default()
-    })
+    let mut config = client::Config::default();
+    config.inactivity_timeout = Some(Duration::from_secs(300));
+    config.keepalive_interval = Some(cfg.keepalive.0);
+    config.keepalive_max = 3;
+    config.maximum_packet_size = MAX_PACKET;
+    config.window_size = WINDOW;
+    config.nodelay = true;
+    config.preferred.kex = Cow::Borrowed(KEY_EXCHANGES);
+    config.preferred.key = Cow::Borrowed(KEY_ALGORITHMS);
+    Arc::new(config)
 }
 
 /// Logs in. `via` is the connection to the jump host, when there is one.
@@ -419,6 +434,8 @@ async fn with_agent(handle: &mut SshHandle, user: &str) -> Result<bool> {
 
 #[cfg(test)]
 mod tests {
+    use russh::Preferred;
+
     use super::*;
 
     fn host(password: Option<&str>, command: Option<&str>) -> Host {
@@ -430,6 +447,19 @@ mod tests {
             text.push_str(&format!("password_command = '{c}'\n"));
         }
         toml::from_str(&text).unwrap()
+    }
+
+    #[test]
+    fn no_key_exchange_is_lost() {
+        let ours = client_config(&Defaults::default());
+        let ours: Vec<_> = ours.preferred.kex.iter().map(AsRef::as_ref).collect();
+        for theirs in Preferred::DEFAULT.kex.iter() {
+            assert!(ours.contains(&theirs.as_ref()), "{theirs:?}");
+        }
+        for group in 14..=18 {
+            let name = format!("diffie-hellman-group{group}-sha");
+            assert!(ours.iter().any(|n| n.starts_with(&name)), "{name}");
+        }
     }
 
     #[tokio::test]
